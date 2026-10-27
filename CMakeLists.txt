@@ -1,0 +1,116 @@
+cmake_minimum_required(VERSION 3.22)
+project(nestopt VERSION 0.9 LANGUAGES CXX)
+
+set(NESTOPT_UTILITIES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/utilities"
+	CACHE PATH "Path to utilities (defaults to the bundled copy)")
+set(NESTOPT_NET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/net"
+	CACHE PATH "Path to net (defaults to the bundled copy)")
+set(NESTOPT_COST_DOMAIN "LINEAR" CACHE STRING "Cost domain: LINEAR or LOG")
+set_property(CACHE NESTOPT_COST_DOMAIN PROPERTY STRINGS LINEAR LOG)
+option(NESTOPT_BUILD_TESTS "Build library regression tests" ON)
+option(NESTOPT_BUILD_EXAMPLES "Build the one-level and two-level optimization examples" ON)
+option(NESTOPT_ENABLE_NATIVE_FAST_MATH "Use -Ofast -march=native" ON)
+option(NESTOPT_ENABLE_FRAME_POINTER "Keep frame pointers for profiling" ON)
+option(NESTOPT_ENABLE_DEBUG_CHECKS "Keep structural checks in optimized builds" OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+	set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+if(NOT EXISTS "${NESTOPT_UTILITIES_DIR}/include/tree/raw_tree.hpp")
+	message(FATAL_ERROR "Set NESTOPT_UTILITIES_DIR to the utilities project")
+endif()
+if(NOT EXISTS "${NESTOPT_NET_DIR}/include/net/network.hpp")
+	message(FATAL_ERROR "Set NESTOPT_NET_DIR to the net project")
+endif()
+
+add_library(nestopt_core INTERFACE)
+add_library(nestopt::core ALIAS nestopt_core)
+target_compile_features(nestopt_core INTERFACE cxx_std_23)
+target_include_directories(nestopt_core INTERFACE
+	"${CMAKE_CURRENT_SOURCE_DIR}/include"
+	"${NESTOPT_UTILITIES_DIR}/include"
+	"${NESTOPT_NET_DIR}/include"
+)
+string(TOUPPER "${NESTOPT_COST_DOMAIN}" cost_domain)
+if(cost_domain STREQUAL "LINEAR")
+	target_compile_definitions(nestopt_core INTERFACE TN_LINEAR_COST_DOMAIN=1)
+elseif(NOT cost_domain STREQUAL "LOG")
+	message(FATAL_ERROR "NESTOPT_COST_DOMAIN must be LINEAR or LOG")
+endif()
+if(NESTOPT_ENABLE_NATIVE_FAST_MATH)
+	target_compile_options(nestopt_core INTERFACE
+		$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Ofast>
+		$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-march=native>
+	)
+endif()
+if(NESTOPT_ENABLE_FRAME_POINTER)
+	target_compile_options(nestopt_core INTERFACE
+		$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fno-omit-frame-pointer>
+	)
+endif()
+if(NESTOPT_ENABLE_DEBUG_CHECKS)
+	target_compile_options(nestopt_core INTERFACE
+		$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-UNDEBUG>
+	)
+endif()
+
+if(NESTOPT_BUILD_EXAMPLES)
+	add_executable(nestopt_one_level source/run_one_level.cpp)
+	target_link_libraries(nestopt_one_level PRIVATE nestopt::core)
+	set_target_properties(nestopt_one_level PROPERTIES OUTPUT_NAME one_level.out)
+	add_executable(nestopt_two_level source/run_two_level.cpp)
+	target_link_libraries(nestopt_two_level PRIVATE nestopt::core)
+	set_target_properties(nestopt_two_level PROPERTIES OUTPUT_NAME two_level.out)
+endif()
+
+if(NESTOPT_BUILD_TESTS)
+	enable_testing()
+	if(UNIX
+		AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/sync_dependencies.sh"
+		AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_dependencies.cmake")
+		find_program(NESTOPT_RSYNC_EXECUTABLE rsync)
+		if(NESTOPT_RSYNC_EXECUTABLE)
+			add_test(NAME sync_dependencies COMMAND ${CMAKE_COMMAND}
+				-DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/tools/sync_dependencies.sh
+				-DWORK=${CMAKE_CURRENT_BINARY_DIR}/test_sync_dependencies
+				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_dependencies.cmake)
+		endif()
+	endif()
+	foreach(name IN ITEMS option periodic_timer logsum tree_window tree_exact tree_ordered tree_slice)
+		add_executable(test_${name} tests/test_${name}.cpp)
+		target_link_libraries(test_${name} PRIVATE nestopt::core)
+		set_target_properties(test_${name} PROPERTIES OUTPUT_NAME test_${name}.out)
+		add_test(NAME ${name} COMMAND test_${name})
+	endforeach()
+	target_sources(test_tree_window PRIVATE tests/test_tree_window_peer.cpp)
+	add_executable(test_tensor_network tests/test_tensor_network.cpp)
+	target_link_libraries(test_tensor_network PRIVATE nestopt::core)
+	add_test(NAME tensor_network COMMAND test_tensor_network "${CMAKE_CURRENT_SOURCE_DIR}/tn")
+	if(NESTOPT_BUILD_EXAMPLES)
+		foreach(dataset IN ITEMS peps12_12 zuchongzhi83_12)
+			add_test(NAME one_level_${dataset} COMMAND ${CMAKE_COMMAND}
+				-DPROGRAM=$<TARGET_FILE:nestopt_one_level>
+				-DCHECKER=$<TARGET_FILE:test_tensor_network>
+				-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/${dataset}.txt
+				-DWORK=${CMAKE_CURRENT_BINARY_DIR}/one_level_${dataset}
+				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_one_level.cmake)
+			set_tests_properties(one_level_${dataset} PROPERTIES TIMEOUT 120)
+		endforeach()
+		add_test(NAME two_level_smoke COMMAND ${CMAKE_COMMAND}
+			-DPROGRAM=$<TARGET_FILE:nestopt_two_level>
+			-DCHECKER=$<TARGET_FILE:test_tensor_network>
+			-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/peps12_12.txt
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/two_level_smoke
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_two_level.cmake)
+		add_test(NAME two_level_zuchongzhi COMMAND ${CMAKE_COMMAND}
+			-DPROGRAM=$<TARGET_FILE:nestopt_two_level>
+			-DCHECKER=$<TARGET_FILE:test_tensor_network>
+			-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/zuchongzhi83_12.txt
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/two_level_zuchongzhi
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_two_level.cmake)
+		set_tests_properties(two_level_smoke two_level_zuchongzhi PROPERTIES
+			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+			TIMEOUT 120
+		)
+	endif()
+endif()

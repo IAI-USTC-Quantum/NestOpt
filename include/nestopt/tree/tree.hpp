@@ -1,0 +1,378 @@
+#ifndef NESTOPT_TREE_HPP
+#define NESTOPT_TREE_HPP
+
+#include "nestopt/tree/node.hpp"
+#include "nestopt/network/tensor_network.hpp"
+#include <net/network.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <iomanip>
+#include <istream>
+#include <string>
+#include <limits>
+#include <memory>
+#include <ostream>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace nestopt {
+
+template <typename LatType> struct TreeWindow;
+template <typename LatType> class Agent;
+
+struct Slice {
+	int edge;
+	double log_dimension;
+};
+
+struct CompactTree {
+	// Each pair (a, b) contracts active tensor b into a; the result keeps id a.
+	std::vector<std::pair<int, int>> contractions;
+	std::vector<Slice> slices;
+};
+
+// Pair count and one pair per line, then slice count and one (id, log10 dimension) per line.
+inline std::ostream& operator<<(std::ostream& os, const CompactTree& tree) {
+	const auto flags = os.flags();
+	const auto precision = os.precision();
+	os << std::dec << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10);
+	os << tree.contractions.size() << '\n';
+	for (const auto [a, b] : tree.contractions)
+		os << a << ' ' << b << '\n';
+	os << tree.slices.size() << '\n';
+	for (const auto& slice : tree.slices)
+		os << slice.edge << ' ' << slice.log_dimension << '\n';
+	os.flags(flags);
+	os.precision(precision);
+	return os;
+}
+
+inline std::istream& operator>>(std::istream& input, CompactTree& tree) {
+	CompactTree parsed;
+	int count;
+	if (!(input >> count) || count < 0) {
+		input.setstate(std::ios::failbit);
+		return input;
+	}
+	for (int i = 0; i < count; ++i) {
+		int a, b;
+		if (!(input >> a >> b))
+			return input;
+		parsed.contractions.emplace_back(a, b);
+	}
+	// EOF after the pairs, with or without trailing whitespace, means no slices.
+	if (!input.eof())
+		input >> std::ws;
+	if (!input.eof()) {
+		if (!(input >> count) || count < 0) {
+			input.setstate(std::ios::failbit);
+			return input;
+		}
+		for (int i = 0; i < count; ++i) {
+			Slice slice;
+			if (!(input >> slice.edge >> slice.log_dimension))
+				return input;
+			parsed.slices.push_back(slice);
+		}
+	}
+	if (input)
+		tree = std::move(parsed);
+	return input;
+}
+
+inline void validate_boundary(const TreeNode& node, const FlatEdges& flat_edges) {
+	int previous = -1;
+	for (const int edge : node.val.flat_inds) {
+		if (edge <= previous || edge < 0 ||
+		    static_cast<std::size_t>(edge) >= flat_edges.edge_weight.size())
+			throw std::invalid_argument("node indices must contain sorted unique valid edge ids");
+		previous = edge;
+	}
+}
+
+inline void validate_children(const TreeNode& node) {
+	if (static_cast<bool>(node.left_child) != static_cast<bool>(node.right_child))
+		throw std::invalid_argument("tree node must have either zero or two children");
+	if (node.left_child &&
+	    (node.left_child == node.right_child || node.left_child->parent != &node ||
+	     node.right_child->parent != &node))
+		throw std::invalid_argument("tree child links and parent links disagree");
+}
+
+// Checks topology and edge ids, not numerical cost summaries.
+inline void validate_tree(const TreeNode* root, const FlatEdges& flat_edges) {
+	flat_edges.validate();
+	if (!root)
+		return;
+	if (root->parent)
+		throw std::invalid_argument("the owned tree root must not have a parent");
+	std::vector<const TreeNode*> pending{root};
+	std::unordered_set<const TreeNode*> visited;
+	std::unordered_set<int> tensor_ids;
+	while (!pending.empty()) {
+		const auto* node = pending.back();
+		pending.pop_back();
+		if (!visited.insert(node).second)
+			throw std::invalid_argument("tree contains a cycle or a shared child");
+		validate_children(*node);
+		validate_boundary(*node, flat_edges);
+		if (node->is_leaf()) {
+			if (node->val.tensor_id < 0 || !tensor_ids.insert(node->val.tensor_id).second)
+				throw std::invalid_argument("physical leaves require distinct nonnegative tensor ids");
+		} else {
+			if (node->val.tensor_id != -1)
+				throw std::invalid_argument("internal nodes must not have a tensor id");
+			pending.push_back(node->right_child);
+			pending.push_back(node->left_child);
+		}
+	}
+}
+
+template <typename LatType = TensorNetwork> class Tree {
+  private:
+	friend class Agent<LatType>;
+	Tree() = default;
+	// Points to the bound Agent's tree pointer, so either object can detach first.
+	Tree** agent_tree_ = nullptr;
+	template <typename T> static T read_value(std::istream& input);
+	static int read_count(std::istream& input);
+
+  public:
+	using WorkingLatType = net::Network<TreeNode*, double, typename LatType::NodeKeyType,
+	                                    typename LatType::EdgeKeyType>;
+
+	TreeNode* tree = nullptr;
+	bool built = false;
+	WorkingLatType working_lat;
+	FlatEdges flat_edges;
+	// Original tensor nodes; preprocessing never replaces these pointers.
+	std::vector<TreeNode*> leaves;
+	std::vector<Slice> slices;
+
+  private:
+	// Surviving working-network edges keep their addresses through preprocessing.
+	std::unordered_map<const typename WorkingLatType::EdgeType*, int> working_edge_ids_;
+
+  public:
+
+	explicit Tree(const TensorNetwork& network) requires std::is_same_v<LatType, TensorNetwork> {
+		network.validate();
+		flat_edges.edge_weight.reserve(network.bond_count());
+		flat_edges.edge_tag.assign(network.bond_count(), 0);
+		for (std::size_t bond = 0; bond < network.bond_count(); ++bond) {
+			double weight;
+			if (network.type == TensorNetwork::Scale::log)
+				weight = cost_domain::weight_from_log(network.log_bond_dimensions[bond]);
+			else if constexpr (cost_domain::is_linear)
+				weight = std::sqrt(static_cast<double>(network.bond_dimensions[bond]));
+			else
+				weight = std::log10(static_cast<double>(network.bond_dimensions[bond]));
+			flat_edges.edge_weight.push_back(weight);
+		}
+		std::vector<std::unique_ptr<TreeNode>> nodes;
+		nodes.reserve(network.node_count());
+		leaves.reserve(network.node_count());
+		std::vector<std::array<int, 2>> endpoints(network.bond_count(), {-1, -1});
+		for (int id = 0; id < static_cast<int>(network.node_count()); ++id) {
+			auto leaf = std::make_unique<TreeNode>();
+			leaf->val.tensor_id = id;
+			leaf->val.flat_inds = network.node_indices[id];
+			std::sort(leaf->val.flat_inds.begin(), leaf->val.flat_inds.end());
+			for (const int bond : leaf->val.flat_inds) {
+				cost_domain::accumulate_weight(leaf->val.this_weight, flat_edges.edge_weight[bond]);
+				auto& ends = endpoints[bond];
+				(ends[0] == -1 ? ends[0] : ends[1]) = id;
+			}
+			leaf->val.hist_max_weight = leaf->val.this_weight;
+			working_lat.emplace(id, typename WorkingLatType::NodeType(id, leaf.get()));
+			leaves.push_back(leaf.get());
+			nodes.push_back(std::move(leaf));
+		}
+		for (int bond = 0; bond < static_cast<int>(network.bond_count()); ++bond) {
+			const auto [first, second] = endpoints[bond];
+			if (second == -1)
+				working_lat.add_ind(first, bond, flat_edges.edge_weight[bond]);
+			else
+				working_lat.add_edge(first, second, bond, bond, flat_edges.edge_weight[bond]);
+		}
+		for (const auto& edge : working_lat.edges)
+			working_edge_ids_.emplace(&edge, edge.front()->first);
+		for (auto& node : nodes)
+			node.release();
+	}
+
+	// Legacy net::Network input uses log10 tensor and bond weights.
+	explicit Tree(const LatType& lat) requires (!std::is_same_v<LatType, TensorNetwork>) {
+		if (lat.empty())
+			throw std::invalid_argument("tensor network must contain at least one node");
+		for (const auto& edge : lat.edges) {
+			if (edge.size() != 1 && edge.size() != 2)
+				throw std::invalid_argument("only dangling and two-ended edges are supported");
+			if (edge.size() == 2 && edge[0]->second.node_itr == edge[1]->second.node_itr)
+				throw std::invalid_argument("self edges must be traced before constructing Tree");
+		}
+
+		// Keep allocations owned until the complete network and tensor indices exist.
+		std::vector<std::unique_ptr<TreeNode>> nodes;
+		nodes.reserve(lat.size());
+		working_lat = lat.template gfmap<WorkingLatType>(
+		    [&](const typename LatType::NodeType& node) {
+			    auto leaf = std::make_unique<TreeNode>();
+			    leaf->val.tensor_id = static_cast<int>(nodes.size());
+			    leaf->val.this_weight = cost_domain::weight_from_log(node.val);
+			    leaf->val.hist_max_weight = leaf->val.this_weight;
+			    leaf->val.flat_inds.reserve(node.inds.size());
+			    auto* result = leaf.get();
+			    nodes.push_back(std::move(leaf));
+			    return result;
+		    },
+		    [](const typename LatType::NodeType& node, const typename LatType::EdgeKeyType& key) {
+			    return cost_domain::weight_from_log(node.ind_val(key));
+		    });
+
+		flat_edges.edge_weight.reserve(working_lat.edges.size());
+		flat_edges.edge_tag.assign(working_lat.edges.size(), 0);
+		for (const auto& edge : working_lat.edges) {
+			const int id = static_cast<int>(flat_edges.edge_weight.size());
+			flat_edges.edge_weight.push_back(edge.front()->second.val);
+			working_edge_ids_.emplace(&edge, id);
+			for (const auto ind : edge)
+				ind->second.node_itr->second.val->val.flat_inds.push_back(id);
+		}
+		leaves.reserve(nodes.size());
+		for (const auto& node : nodes)
+			leaves.push_back(node.get());
+		for (auto& node : nodes)
+			node.release();
+	}
+
+	// Independent copy of a built Tree. Node values are copied without repair.
+	std::unique_ptr<Tree> duplicate() const {
+		if (!built)
+			throw std::logic_error("duplicate requires a built Tree");
+		auto result = std::unique_ptr<Tree>(new Tree());
+		const auto& source = *this;
+		auto& saved = *result;
+		saved.flat_edges = source.flat_edges;
+		saved.slices = source.slices;
+		if (!source.tree) {
+			saved.built = true;
+			return result;
+		}
+		std::vector<std::unique_ptr<TreeNode>> nodes;
+		std::unordered_map<const TreeNode*, TreeNode*> copies;
+		tree::traverse(static_cast<const TreeNode*>(source.tree), [&](const TreeNode* node) {
+			auto copy = std::make_unique<TreeNode>(node->val);
+			if (!node->is_leaf())
+				copy->set_children(copies.at(node->left_child), copies.at(node->right_child));
+			copies.emplace(node, copy.get());
+			nodes.push_back(std::move(copy));
+		});
+		saved.leaves.reserve(source.leaves.size());
+		for (const auto* leaf : source.leaves)
+			saved.leaves.push_back(copies.at(leaf));
+
+		// Rebuild links to the copied nodes and preserve the original flat edge ids.
+		// Do not use Network's copy constructor: it changes shared edge-order scratch.
+		using WorkingLat = typename Tree<LatType>::WorkingLatType;
+		WorkingLat working;
+		for (const auto& [key, node] : source.working_lat)
+			working.emplace(key, typename WorkingLat::NodeType(key, copies.at(node.val)));
+		for (const auto& edge : source.working_lat.edges) {
+			const auto first = edge.front();
+			if (edge.size() == 1) {
+				working.add_ind(first->second.node_itr->first, first->first, first->second.val);
+			} else {
+				const auto second = edge.back();
+				working.add_edge(first->second.node_itr->first, second->second.node_itr->first,
+				                 first->first, second->first, first->second.val);
+			}
+			working.edges.back().tag = edge.tag;
+			saved.working_edge_ids_.emplace(&working.edges.back(), source.working_edge_ids_.at(&edge));
+		}
+		auto* root = source.tree ? copies.at(source.tree) : nullptr;
+		saved.working_lat = std::move(working);
+		saved.tree = root;
+		saved.built = true;
+		for (auto& node : nodes)
+			node.release();
+		return result;
+	}
+
+	// Complete tree serialization, defined in tree/io.hpp.
+	void write(std::ostream& output) const requires std::is_same_v<LatType, TensorNetwork>;
+	static std::unique_ptr<Tree> read(std::istream& input)
+	    requires std::is_same_v<LatType, TensorNetwork>;
+
+	Tree(const Tree&) = delete;
+	Tree& operator=(const Tree&) = delete;
+	// Windows refer to this object and its edge table, so its address is stable.
+	Tree(Tree&&) = delete;
+	Tree& operator=(Tree&&) = delete;
+
+	~Tree() {
+		if (agent_tree_)
+			*agent_tree_ = nullptr;
+		clear();
+	}
+
+	TreeWindow<LatType> global_window() {
+		if (!built)
+			throw std::logic_error("global_window requires a built Tree");
+		return TreeWindow<LatType>(*this, tree, leaves);
+	}
+
+	TreeWindow<LatType> preprocessed_window() {
+		if (!built)
+			throw std::logic_error("preprocessed_window requires a built Tree");
+		std::vector<TreeNode*> frontier;
+		frontier.reserve(working_lat.size());
+		for (const auto& [key, node] : working_lat)
+			frontier.push_back(node.val);
+		return TreeWindow<LatType>(*this, tree, std::move(frontier));
+	}
+
+	// Read the root's current cache without recomputing it.
+	double contraction_cost() const {
+		if (!tree)
+			throw std::logic_error("contraction_cost requires a built tree");
+		return tree->val.contraction_cost;
+	}
+
+	void validate() const {
+		validate_tree(tree, flat_edges);
+		if (!tree)
+			for (const auto& [key, node] : working_lat)
+				validate_tree(node.val, flat_edges);
+	}
+
+	// All windows become invalid.
+	void clear() noexcept {
+		if (tree)
+			tree::delete_subtree(tree);
+		else
+			for (auto& [key, node] : working_lat)
+				tree::delete_subtree(node.val);
+		tree = nullptr;
+		built = false;
+		working_lat.clear();
+		working_lat.edges.clear();
+		leaves.clear();
+		flat_edges.edge_weight.clear();
+		flat_edges.edge_tag.clear();
+		slices.clear();
+		working_edge_ids_.clear();
+	}
+};
+
+Tree(const TensorNetwork&) -> Tree<TensorNetwork>;
+
+} // namespace nestopt
+
+#endif

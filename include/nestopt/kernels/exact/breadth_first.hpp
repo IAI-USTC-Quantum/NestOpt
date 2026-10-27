@@ -1,0 +1,576 @@
+#ifndef NESTOPT_KERNELS_EXACT_BREADTH_FIRST_HPP
+#define NESTOPT_KERNELS_EXACT_BREADTH_FIRST_HPP
+
+#include "nestopt/numeric/cost_domain.hpp"
+#include "nestopt/kernels/exact/weight_rec.hpp"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <random>
+#include <tuple>
+#include <vector>
+
+namespace nestopt {
+
+using MergeRecord = std::tuple<int, int, double, double>;
+
+inline void build_neighbor_masks(const std::vector<double>& weight, int size, int comb_size,
+                                 std::vector<int>& neighbor) {
+	const auto* weight_data = weight.data();
+	auto* neighbor_data = neighbor.data();
+	neighbor_data[0] = 0;
+	for (int ord = 0; ord < size; ++ord)
+		neighbor_data[1 << ord] = 1 << ord;
+	for (int i = 0; i < size; ++i) {
+		const int i_mask = 1 << i;
+		for (int j = i + 1; j < size; ++j) {
+			if (cost_domain::has_connection(weight_data[i * size + j])) {
+				const int j_mask = 1 << j;
+				neighbor_data[i_mask] |= j_mask;
+				neighbor_data[j_mask] |= i_mask;
+			}
+		}
+	}
+	neighbor_data[3] = neighbor_data[1] | neighbor_data[2];
+	neighbor_data[5] = neighbor_data[1] | neighbor_data[4];
+	neighbor_data[6] = neighbor_data[2] | neighbor_data[4];
+	neighbor_data[7] = neighbor_data[3] | neighbor_data[4];
+	for (int base = 8; base < comb_size; base <<= 1) {
+		const int base_neighbor = neighbor_data[base];
+		for (int rest = 0; rest < base; ++rest)
+			neighbor_data[base + rest] = neighbor_data[rest] | base_neighbor;
+	}
+}
+
+// Test whether the bitmask-induced subgraph is connected using prebuilt masks.
+inline bool check_connected(int total, int* neighbor) {
+
+	int connected = total & -total;
+	while (true) {
+		const int next = neighbor[connected] & total;
+		if (next == connected) {
+			return connected == total;
+		}
+		connected = next;
+	}
+}
+
+// Move to the next integer mask with the same popcount.
+inline void next_same_popcount_mask(int& total) {
+
+	int right1 = total & -total;
+	total += right1;
+	int right1_after = total & -total;
+	total += right1_after / right1 / 2 - 1;
+}
+
+struct breadth_first_split_cache {
+	std::vector<int> totals;
+	std::vector<int> offsets;
+	std::vector<std::uint16_t> values;
+};
+
+// Build and reuse all subset/split pairs for small sizes; indexed by size.
+inline const breadth_first_split_cache& get_breadth_first_split_cache(int size) {
+	static thread_local std::array<bool, 17> cached_size_built = {};
+	static thread_local std::array<breadth_first_split_cache, 17> cached_splits;
+	if (cached_size_built[size])
+		return cached_splits[size];
+
+	int comb_size = 1 << size;
+	auto& cache = cached_splits[size];
+	cached_size_built[size] = true;
+	cache.totals.clear();
+	cache.offsets.assign(comb_size + 1, 0);
+	cache.values.clear();
+	cache.totals.reserve(comb_size);
+	std::vector<std::vector<std::uint16_t>> split_groups(comb_size);
+	std::vector<int> total_pos(size);
+
+	int total, sub_choice, max_sub_choice, sub;
+	for (int s = 4; s <= size; ++s) {
+		total = (1 << s) - 1;
+		while (total < comb_size) {
+			cache.totals.push_back(total);
+			for (int digit = 0, eff_digits = 0; total >> digit; ++digit)
+				if (total >> digit & 1)
+					total_pos[eff_digits++] = digit;
+			for (int s2 = 1; s2 <= s / 2; ++s2) {
+				sub_choice = (1 << s2) - 1;
+				if (s2 + s2 == s)
+					max_sub_choice = 1 << (s - 1);
+				else
+					max_sub_choice = 1 << s;
+				while (sub_choice < max_sub_choice) {
+					sub = 0;
+					for (int i = 0; i < s; ++i)
+						sub += (sub_choice >> i & 1) << total_pos[i];
+					split_groups[total].push_back(static_cast<std::uint16_t>(sub));
+					next_same_popcount_mask(sub_choice);
+				}
+			}
+			next_same_popcount_mask(total);
+		}
+	}
+	int offset = 0;
+	for (int mask = 0; mask < comb_size; ++mask) {
+		cache.offsets[mask] = offset;
+		offset += split_groups[mask].size();
+	}
+	cache.offsets[comb_size] = offset;
+	cache.values.reserve(offset);
+	for (auto& group : split_groups)
+		cache.values.insert(cache.values.end(), group.begin(), group.end());
+	return cache;
+}
+
+// Reusable scratch tables for breadth-first exact contraction on one thread.
+struct breadth_first_workspace {
+	int comb_size = 0;
+	int table_size = 0;
+	std::vector<double> cost_total_rec;
+	std::vector<double> weight_rec;
+	std::vector<double> incident_sum;
+	std::vector<unsigned char> calculated;
+	std::vector<int> left_child;
+	std::vector<int> right_child;
+	std::vector<int> neighbor;
+
+	// Resize tables for a problem size and clear only entries used this round.
+	void reset(int size) {
+		comb_size = 1 << size;
+		table_size = size * comb_size;
+		cost_total_rec.resize(comb_size);
+		weight_rec.resize(comb_size);
+		if (size <= 8)
+			incident_sum.resize(0);
+		else
+			incident_sum.resize(table_size);
+		calculated.resize(comb_size);
+		left_child.resize(comb_size);
+		right_child.resize(comb_size);
+		neighbor.resize(comb_size);
+		std::fill(calculated.begin(), calculated.begin() + comb_size, 0);
+		std::fill(neighbor.begin(), neighbor.begin() + comb_size, 0);
+		for (int ord = 0; ord < size; ++ord) {
+			const int singleton = 1 << ord;
+			cost_total_rec[singleton] = cost_domain::additive_zero();
+			calculated[singleton] = true;
+			left_child[singleton] = -1;
+			right_child[singleton] = -1;
+		}
+	}
+};
+
+inline double exact_pair_weight(const std::vector<double>& weight) {
+	if constexpr (cost_domain::is_linear)
+		return weight[0] * weight[3] / (weight[1] * weight[1]);
+	else
+		return weight[0] + weight[3] - 2. * weight[1];
+}
+
+inline bool exact_pre_reject(double& cost_total, double pre_reject_cost, double cost0,
+                             double cost1) {
+	if constexpr (cost_domain::is_linear) {
+		cost_total = cost_domain::combine_cost(cost0, cost1);
+		return cost_total >= pre_reject_cost;
+	} else {
+		if (cost0 >= pre_reject_cost || cost1 >= pre_reject_cost)
+			return true;
+		cost_total = cost_domain::combine_cost(cost0, cost1);
+		return false;
+	}
+}
+
+inline bool exact_pre_reject(double& cost_total, double pre_reject_cost, double cost0, double cost1,
+                             double cost2) {
+	if constexpr (cost_domain::is_linear) {
+		cost_total = cost_domain::combine_cost(cost0, cost1, cost2);
+		return cost_total >= pre_reject_cost;
+	} else {
+		if (cost0 >= pre_reject_cost || cost1 >= pre_reject_cost || cost2 >= pre_reject_cost)
+			return true;
+		cost_total = cost_domain::combine_cost(cost0, cost1, cost2);
+		return false;
+	}
+}
+
+inline double exact_random_draw(std::default_random_engine& R, double random_scale) {
+	return static_cast<double>(R() - R.min()) * random_scale;
+}
+
+inline double exact_randomized_total(double cost_total, double random_draw) {
+	if constexpr (cost_domain::is_linear)
+		return cost_total / cost_domain::pow10_small(random_draw);
+	else
+		return cost_total - random_draw;
+}
+
+template <bool HasCostCap, bool Connected>
+void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
+                                   std::default_random_engine& R,
+                                   breadth_first_workspace& workspace) {
+	int comb_size = 1 << size;
+	auto* cost_total_data = workspace.cost_total_rec.data();
+	auto* weight_data = workspace.weight_rec.data();
+	auto* calculated_data = workspace.calculated.data();
+	auto* left_child_data = workspace.left_child.data();
+	auto* right_child_data = workspace.right_child.data();
+	auto* neighbor_data = workspace.neighbor.data();
+
+	int total, sub;
+	double this_cost, this_weight, cost_total;
+	const double soft_cost_cap =
+	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size);
+	const double initial_reject_cost =
+	    cost_domain::random_upper_bound(soft_cost_cap, randomness);
+	const double random_scale =
+	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
+	for (int i = 0; i < size; ++i) {
+		const int left = 1 << i;
+		for (int j = i + 1; j < size; ++j) {
+			const int right = 1 << j;
+			const int pair = left | right;
+			if constexpr (Connected) {
+				if ((neighbor_data[left] & right) == 0)
+					continue;
+			}
+			const double pair_weight = weight_data[pair];
+			const double pair_cost = cost_domain::contraction_cost_from_weights(
+			    pair_weight, weight_data[left], weight_data[right]);
+			if constexpr (HasCostCap) {
+				if (pair_cost >= initial_reject_cost)
+					continue;
+			}
+			cost_total_data[pair] = pair_cost;
+			left_child_data[pair] = left;
+			right_child_data[pair] = right;
+			calculated_data[pair] = true;
+
+			int add_mask;
+			if constexpr (Connected)
+				add_mask = neighbor_data[pair] & ~pair;
+			else
+				add_mask = (comb_size - 1) & ~pair;
+			while (add_mask) {
+				sub = add_mask & -add_mask;
+				add_mask ^= sub;
+				total = pair | sub;
+				this_weight = weight_data[total];
+				const double sub_weight = weight_data[sub];
+				const double complement_weight = pair_weight;
+				this_cost = cost_domain::contraction_cost_from_weights(
+				    this_weight, sub_weight, complement_weight);
+				const bool total_calculated = calculated_data[total];
+				const double total_best = total_calculated
+				                              ? cost_total_data[total]
+				                              : cost_domain::additive_zero();
+				if constexpr (HasCostCap) {
+					const double accept_threshold = total_calculated ? total_best : soft_cost_cap;
+					const double pre_reject_cost = cost_domain::random_upper_bound(
+					    accept_threshold, randomness);
+					if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, pair_cost)) {
+						continue;
+					}
+					const double randomized_cost =
+					    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+					if (randomized_cost < accept_threshold) {
+						cost_total_data[total] = randomized_cost;
+						left_child_data[total] = sub;
+						right_child_data[total] = pair;
+						calculated_data[total] = true;
+					}
+				} else if (total_calculated) {
+					const double accept_threshold = total_best;
+					const double pre_reject_cost = cost_domain::random_upper_bound(
+					    accept_threshold, randomness);
+					if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, pair_cost)) {
+						continue;
+					}
+					const double randomized_cost =
+					    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+					if (randomized_cost < accept_threshold) {
+						cost_total_data[total] = randomized_cost;
+						left_child_data[total] = sub;
+						right_child_data[total] = pair;
+						calculated_data[total] = true;
+					}
+				} else {
+					cost_total = cost_domain::combine_cost(this_cost, pair_cost);
+					cost_total_data[total] =
+					    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+					left_child_data[total] = sub;
+					right_child_data[total] = pair;
+					calculated_data[total] = true;
+				}
+			}
+		}
+	}
+}
+
+template <bool HasCostCap, bool Connected>
+void run_breadth_first_cached_split_kernel(int size, double cost_cap, double randomness,
+                                           std::default_random_engine& R,
+                                           breadth_first_workspace& workspace) {
+	auto* cost_total_data = workspace.cost_total_rec.data();
+	auto* weight_data = workspace.weight_rec.data();
+	auto* calculated_data = workspace.calculated.data();
+	auto* left_child_data = workspace.left_child.data();
+	auto* right_child_data = workspace.right_child.data();
+	auto* neighbor = workspace.neighbor.data();
+
+	const auto& splits = get_breadth_first_split_cache(size);
+	const auto* const split_offsets = splits.offsets.data();
+	const auto* const split_values = splits.values.data();
+	const double soft_cost_cap =
+	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size);
+	const double random_scale =
+	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
+	int total, sub, complement;
+	double this_cost, this_weight, cost_total;
+	for (const int cached_total : splits.totals) {
+		total = cached_total;
+		if constexpr (Connected) {
+			if (!check_connected(total, neighbor)) {
+				continue;
+			}
+		}
+		this_weight = weight_data[total];
+		bool total_calculated = false;
+		double total_best = cost_domain::additive_zero();
+		const auto* split_ptr = split_values + split_offsets[total];
+		const auto* const split_end = split_values + split_offsets[total + 1];
+		for (; split_ptr != split_end; ++split_ptr) {
+			sub = *split_ptr;
+			complement = total ^ sub;
+			if (!(calculated_data[sub] & calculated_data[complement])) {
+				continue;
+			}
+			const double sub_weight = weight_data[sub];
+			const double complement_weight = weight_data[complement];
+			const double sub_total_cost = cost_total_data[sub];
+			const double complement_total_cost = cost_total_data[complement];
+			this_cost = cost_domain::contraction_cost_from_weights(
+			    this_weight, sub_weight, complement_weight);
+			if constexpr (HasCostCap) {
+				const double accept_threshold = total_calculated ? total_best : soft_cost_cap;
+				const double pre_reject_cost =
+				    cost_domain::random_upper_bound(accept_threshold, randomness);
+				if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, sub_total_cost,
+				                     complement_total_cost)) {
+					continue;
+				}
+				const double randomized_cost =
+				    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+				if (randomized_cost < accept_threshold) {
+					total_calculated = true;
+					total_best = randomized_cost;
+					cost_total_data[total] = randomized_cost;
+					left_child_data[total] = sub;
+					right_child_data[total] = complement;
+				}
+			} else if (total_calculated) {
+				const double accept_threshold = total_best;
+				const double pre_reject_cost =
+				    cost_domain::random_upper_bound(accept_threshold, randomness);
+				if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, sub_total_cost,
+				                     complement_total_cost)) {
+					continue;
+				}
+				const double randomized_cost =
+				    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+				if (randomized_cost < accept_threshold) {
+					total_best = randomized_cost;
+					cost_total_data[total] = randomized_cost;
+					left_child_data[total] = sub;
+					right_child_data[total] = complement;
+				}
+			} else {
+				cost_total = cost_domain::combine_cost(this_cost, sub_total_cost,
+				                                                       complement_total_cost);
+				const double randomized_cost =
+				    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+				total_calculated = true;
+				total_best = randomized_cost;
+				cost_total_data[total] = randomized_cost;
+				left_child_data[total] = sub;
+				right_child_data[total] = complement;
+			}
+		}
+		if (total_calculated)
+			calculated_data[total] = true;
+	}
+}
+
+template <bool HasCostCap, bool Connected>
+void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double randomness,
+                                               std::default_random_engine& R,
+                                               breadth_first_workspace& workspace) {
+	int comb_size = workspace.comb_size;
+	auto* cost_total_data = workspace.cost_total_rec.data();
+	auto* weight_data = workspace.weight_rec.data();
+	auto* calculated_data = workspace.calculated.data();
+	auto* left_child_data = workspace.left_child.data();
+	auto* right_child_data = workspace.right_child.data();
+	auto* neighbor_data = workspace.neighbor.data();
+	std::vector<int> total_pos(size);
+	auto* total_pos_data = total_pos.data();
+
+	int total, sub_choice, max_sub_choice, sub, complement;
+	double this_cost, this_weight, cost_total;
+	const double soft_cost_cap =
+	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size);
+	const double random_scale =
+	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
+	for (int s = 4; s <= size; ++s) {
+		total = (1 << s) - 1;
+		while (total < comb_size) {
+			if constexpr (Connected) {
+				if (!check_connected(total, neighbor_data)) {
+					next_same_popcount_mask(total);
+					continue;
+				}
+			}
+			this_weight = weight_data[total];
+			bool total_calculated = false;
+			double total_best = cost_domain::additive_zero();
+
+			for (int digit = 0, eff_digits = 0; total >> digit; ++digit)
+				if (total >> digit & 1)
+					total_pos_data[eff_digits++] = digit;
+			for (int s2 = 1; s2 <= s / 2; ++s2) {
+				sub_choice = (1 << s2) - 1;
+				if (s2 + s2 == s)
+					max_sub_choice = 1 << (s - 1);
+				else
+					max_sub_choice = 1 << s;
+				while (sub_choice < max_sub_choice) {
+					sub = 0;
+					for (int i = 0; i < s; ++i)
+						sub += (sub_choice >> i & 1) << total_pos_data[i];
+					complement = total ^ sub;
+					next_same_popcount_mask(sub_choice);
+					if (!(calculated_data[sub] & calculated_data[complement])) {
+						continue;
+					}
+					const double sub_weight = weight_data[sub];
+					const double complement_weight = weight_data[complement];
+					const double sub_total_cost = cost_total_data[sub];
+					const double complement_total_cost = cost_total_data[complement];
+					this_cost = cost_domain::contraction_cost_from_weights(
+					    this_weight, sub_weight, complement_weight);
+					if constexpr (HasCostCap) {
+						const double accept_threshold =
+						    total_calculated ? total_best : soft_cost_cap;
+						const double pre_reject_cost =
+						    cost_domain::random_upper_bound(accept_threshold,
+						                                                    randomness);
+						if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, sub_total_cost,
+						                     complement_total_cost)) {
+							continue;
+						}
+						const double randomized_cost =
+						    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+						if (randomized_cost < accept_threshold) {
+							total_calculated = true;
+							total_best = randomized_cost;
+							cost_total_data[total] = randomized_cost;
+							left_child_data[total] = sub;
+							right_child_data[total] = complement;
+						}
+					} else if (total_calculated) {
+						const double accept_threshold = total_best;
+						const double pre_reject_cost =
+						    cost_domain::random_upper_bound(accept_threshold,
+						                                                    randomness);
+						if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, sub_total_cost,
+						                     complement_total_cost)) {
+							continue;
+						}
+						const double randomized_cost =
+						    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+						if (randomized_cost < accept_threshold) {
+							total_best = randomized_cost;
+							cost_total_data[total] = randomized_cost;
+							left_child_data[total] = sub;
+							right_child_data[total] = complement;
+						}
+					} else {
+						cost_total = cost_domain::combine_cost(
+						    this_cost, sub_total_cost, complement_total_cost);
+						const double randomized_cost =
+						    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
+						total_calculated = true;
+						total_best = randomized_cost;
+						cost_total_data[total] = randomized_cost;
+						left_child_data[total] = sub;
+						right_child_data[total] = complement;
+					}
+				}
+			}
+			if (total_calculated)
+				calculated_data[total] = true;
+
+			next_same_popcount_mask(total);
+		}
+	}
+}
+
+template <bool HasCostCap, bool Connected>
+void run_breadth_first_inner(const std::vector<double>& weight, int size, double cost_cap,
+                             double randomness, std::default_random_engine& R,
+                             breadth_first_workspace& workspace) {
+	workspace.reset(size);
+	precompute_weight_rec(weight, size, workspace.comb_size, workspace.incident_sum,
+	                      workspace.weight_rec);
+	if constexpr (Connected)
+		build_neighbor_masks(weight, size, workspace.comb_size, workspace.neighbor);
+	run_breadth_first_pair_triple<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace);
+	if (size <= 16)
+		run_breadth_first_cached_split_kernel<HasCostCap, Connected>(size, cost_cap, randomness, R,
+		                                                             workspace);
+	else
+		run_breadth_first_on_the_fly_split_kernel<HasCostCap, Connected>(size, cost_cap, randomness,
+		                                                                 R, workspace);
+}
+
+// Dispatch runtime flags to compile-time HasCostCap / Connected instances.
+inline void run_breadth_first(const std::vector<double>& weight, int size, bool connected,
+                              double cost_cap, double randomness, std::default_random_engine& R,
+                              breadth_first_workspace& workspace) {
+	if (cost_cap >= 0.) {
+		if (connected)
+			run_breadth_first_inner<true, true>(weight, size, cost_cap, randomness, R, workspace);
+		else
+			run_breadth_first_inner<true, false>(weight, size, cost_cap, randomness, R, workspace);
+	} else {
+		if (connected)
+			run_breadth_first_inner<false, true>(weight, size, cost_cap, randomness, R, workspace);
+		else
+			run_breadth_first_inner<false, false>(weight, size, cost_cap, randomness, R, workspace);
+	}
+}
+
+// Emit the search tree as postorder merge records instead of allocating tree nodes.
+inline int emit_merge_records(std::vector<MergeRecord>& result,
+                              const std::vector<double>& weight_rec,
+                              const std::vector<int>& left_child,
+                              const std::vector<int>& right_child, int pos) {
+	if (left_child[pos] != -1 && right_child[pos] != -1) {
+		const int left = left_child[pos];
+		const int right = right_child[pos];
+		const int left_min = emit_merge_records(result, weight_rec, left_child, right_child, left);
+		const int right_min =
+		    emit_merge_records(result, weight_rec, left_child, right_child, right);
+		const int this_min = std::min(left_min, right_min);
+		const double this_cost = cost_domain::contraction_cost_from_weights(
+		    weight_rec[pos], weight_rec[left], weight_rec[right]);
+		result.push_back({left_min, right_min, weight_rec[pos], this_cost});
+		return this_min;
+	}
+	return __builtin_ctz(static_cast<unsigned>(pos));
+}
+
+} // namespace nestopt
+
+#endif

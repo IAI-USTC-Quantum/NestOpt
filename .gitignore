@@ -1,0 +1,50 @@
+# Ignore everything unless explicitly allowed below.
+*
+
+# Repository metadata and shared build configuration.
+!/.gitignore
+!/CMakeLists.txt
+!/CMakePresets.json
+!/LICENSE
+!/README*.md
+
+# Library headers and example programs.
+!/include/
+!/include/**/
+!/include/**/*.hpp
+!/source/
+!/source/**/
+!/source/**/*.cpp
+!/source/**/*.hpp
+
+# Bundled dependencies: headers, documentation, and licenses.
+!/external/
+!/external/net/
+!/external/utilities/
+!/external/*/include/
+!/external/*/include/**/
+!/external/*/include/**/*.hpp
+!/external/*/README*.md
+!/external/*/LICENSE*
+!/external/*/COPYING*
+
+# Tests, example options, and tensor-network inputs.
+!/tests/
+!/tests/**/
+!/tests/**/*.cpp
+!/tests/**/*.hpp
+!/tests/test_one_level.cmake
+!/tests/test_two_level.cmake
+!/examples/
+!/examples/*.option
+!/tn/
+!/tn/*.txt
+!/tn/README*.md
+
+# Public API documentation only.
+!/docs/
+!/docs/reference.md
+!/docs/reference.zh-CN.md
+
+# macOS resource forks can have the same extension as an allowed file.
+._*

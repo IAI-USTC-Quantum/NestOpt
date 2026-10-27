@@ -1,0 +1,29 @@
+# LO(16): 10000 optimization steps.
+# Run from the repository root; paths are relative to the working directory.
+
+# Input, output, and random seed.
+mode                 a new
+tensor_file          a tn/peps12_12.txt
+output_prefix        a output/one_level
+seed                 i 4
+
+# Initial tree.
+preprocess           l 1
+builder              a random
+build_trials         i 1
+
+# RCC parameters, used when builder = rcc.
+max_cluster_size     i 4
+cluster_beta         d 6
+seed_beta            d 0.5
+singleton_merge_beta d 100
+
+# Local optimization. For load/resume, step_0 counts additional steps.
+size_0               i 16
+step_0               i 10000
+randomness           d 0.01
+exact_connected      l 1
+
+# Reporting and stopping. A zero time limit means run all steps.
+log_interval_s       d 0.1
+time_limit_s         d 0

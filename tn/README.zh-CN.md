@@ -1,0 +1,81 @@
+# NestOpt 张量网络数据
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+本目录提供 38 个用于测试缩并顺序优化的张量网络。文件只记录网络连接关系和 bond 维度，不包含张量元素。
+
+## 数据列表
+
+| 系列 | 文件名 | 可用参数 | 数量 |
+| --- | --- | --- | --- |
+| 3D PEPS | `3dpeps<L>.txt` | L = 4、6、7、8、9、10、12、14、16、18、20、22、24、26、28、30 | 16 |
+| 2D PEPS | `peps<L>_<L>.txt` | L = 12、16、20、24、28、32、36、40、44、48 | 10 |
+| Sycamore 53 | `sycamore53_<d>.txt` | d = 12、16、20、24、28、32 | 6 |
+| Zuchongzhi 83 | `zuchongzhi83_<d>.txt` | d = 12、16、20、24、28、32 | 6 |
+
+随附文件均使用 `log scale`，保存 bond 维度的 log10 值。库也支持下面介绍的 `linear scale` 格式；输入文件的 scale 不需要与编译时的内部 cost domain 相同。
+
+## 在示例程序中使用
+
+在 option 文件中通过 `tensor_file` 选择网络，例如：
+
+```text
+tensor_file a tn/peps12_12.txt
+```
+
+完成编译后，从仓库根目录运行：
+
+```sh
+./build-profile/one_level.out examples/one_level.option
+```
+
+该配置默认使用 [peps12_12.txt](peps12_12.txt)。修改 `tensor_file` 即可选择其他网络，路径相对于运行程序时的目录。两层优化使用相同的输入格式，完整参数和输出说明见[项目 README](../README.zh-CN.md)。
+
+## 文件格式
+
+文件按以下顺序记录数据：
+
+1. Scale：`linear scale` 或 `log scale`。
+2. Bond 数量，随后依次给出每个 bond 的维度。
+3. Tensor 数量，随后依次给出每个 tensor 的 indices：先写数量，再写对应的 bond ID。
+
+Bond 和 tensor 的 ID 分别由它们在文件中的顺序确定，均从 0 开始。建议每个 bond 的维度独占一行，每个 tensor 的 indices 独占一行；读取时以空白分隔，不要求固定换行位置。数据文件不支持行内注释。
+
+| Scale | 存储的数值 | 要求 |
+| --- | --- | --- |
+| `linear scale` | 实际 bond 维度，例如 100 | 正整数，使用 `int` 读取 |
+| `log scale` | Bond 维度的 log10，例如维度 100 存为 2 | 有限的非负数，使用 `double` 读取 |
+
+下面是一个完整例子：
+
+```text
+linear scale
+3
+4
+8
+2
+4
+2 0 2
+2 0 1
+1 1
+0
+```
+
+这个网络有 3 个 bond，维度分别为 4、8、2，以及 4 个 tensor：
+
+- Tensor 0 包含 bond 0 和 bond 2。
+- Tensor 1 包含 bond 0 和 bond 1。
+- Tensor 2 只包含 bond 1。
+- Tensor 3 没有 indices，是一个 scalar tensor。
+
+因此，bond 0 连接 tensor 0 和 1，bond 1 连接 tensor 1 和 2，bond 2 是 tensor 0 的悬空指标。
+
+## 输入约束
+
+- 网络至少包含一个 tensor；允许没有 indices 的 scalar tensor。
+- 每个 bond 必须出现在一个或两个不同 tensor 上。出现一次表示悬空指标，出现两次表示这两个 tensor 之间的连接。
+- 不支持连接三个及以上 tensor 的超边，也不允许同一个 tensor 重复包含同一个 bond。
+- 所有 bond ID 必须在声明的 bond 数量范围内，不允许声明后没有任何 tensor 使用的 bond。
+- 不单独记录 tensor 大小；它由该 tensor 所有 indices 的维度乘积确定。
+
+缩并顺序输出中的 tensor ID 和 slicing 记录中的 bond ID 都对应输入文件中的 ID。

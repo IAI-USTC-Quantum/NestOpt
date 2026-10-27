@@ -1,0 +1,24 @@
+# NLO(100,6): 1000 outer steps, 25000 inner steps per trial.
+# Run from the repository root; paths are relative to the working directory.
+
+# Input, output, and random seed.
+mode                 a resume
+# Full snapshots preserve preprocessing groups.
+snapshot_input       a output/two_level.snapshot
+output_prefix        a output/two_level_resume
+seed                 i 5
+
+# Inner optimization, repeated for each outer trial.
+size_0               i 6
+step_0               i 25000
+randomness           d 0.01
+exact_connected      l 1
+
+# Outer optimization and acceptance. For load/resume, step_1 counts additional steps.
+size_1               i 100
+step_1               i 1000
+optimizer_trial      i 5
+accept_randomness    d 0.01
+
+# Stopping. A zero time limit means run all outer steps.
+time_limit_s         d 0

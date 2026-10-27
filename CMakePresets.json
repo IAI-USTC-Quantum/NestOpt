@@ -1,0 +1,41 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "profile",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-profile",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "NESTOPT_COST_DOMAIN": "LINEAR",
+        "NESTOPT_ENABLE_FRAME_POINTER": "ON"
+      }
+    },
+    {
+      "name": "profile-checks",
+      "inherits": "profile",
+      "binaryDir": "${sourceDir}/build-profile-checks",
+      "cacheVariables": {
+        "NESTOPT_ENABLE_DEBUG_CHECKS": "ON"
+      }
+    },
+    {
+      "name": "profile-log",
+      "inherits": "profile-checks",
+      "binaryDir": "${sourceDir}/build-profile-log",
+      "cacheVariables": {
+        "NESTOPT_COST_DOMAIN": "LOG"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "profile", "configurePreset": "profile" },
+    { "name": "profile-checks", "configurePreset": "profile-checks" },
+    { "name": "profile-log", "configurePreset": "profile-log" }
+  ],
+  "testPresets": [
+    { "name": "profile", "configurePreset": "profile", "output": { "outputOnFailure": true } },
+    { "name": "profile-checks", "configurePreset": "profile-checks", "output": { "outputOnFailure": true } },
+    { "name": "profile-log", "configurePreset": "profile-log", "output": { "outputOnFailure": true } }
+  ]
+}
