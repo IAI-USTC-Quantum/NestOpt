@@ -60,7 +60,7 @@ GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本�
 ./build-profile/two_level.out examples/two_level.option
 ```
 
-两个程序新建任务时都开启预处理，并优化预处理后的窗口，保留已经固定的缩并。load 和 resume 配置采用相同的优化参数；加载缩并顺序不恢复预处理分组，完整快照续算则保留分组。这些配置用于实际优化，不是短流程检查。只想快速检查时，可以减少步数或设置 `time_limit_s`。
+两个程序新建任务时默认使用 aggressive 预处理，并优化预处理后的窗口，保留已经固定的缩并。load 和 resume 配置采用相同的优化参数；加载缩并顺序不恢复预处理分组，完整快照续算则保留分组。这些配置用于实际优化，不是短流程检查。只想快速检查时，可以减少步数或设置 `time_limit_s`。
 
 ### 参数配置
 
@@ -77,7 +77,7 @@ size_0               i 16
 step_0               i 10000
 randomness           d 0.01
 exact_connected      l 1
-preprocess           l 1
+preprocess           a aggressive
 ```
 
 通用参数：
@@ -100,8 +100,10 @@ preprocess           l 1
 | `step_0` | 单层优化步数，或两层优化每次 trial 的内层步数 | 单层为 10000；两层为 25000 |
 | `randomness` | 精确求解器使用的随机量 | 0.01 |
 | `exact_connected` | 精确求解器是否要求连通缩并 | 1 |
-| `preprocess` | 新建任务时是否预处理网络 | 1 |
+| `preprocess` | 新建任务使用的预处理模式：`none`、`bounded` 或 `aggressive` | `aggressive` |
 | `time_limit_s` | 优化时间上限，单位秒；0 表示不限制时间 | 0 |
+
+`none` 保持输入网络不变。`aggressive` 是原有的 tensor-size reduction heuristic。`bounded` 只处理恰有两个不同 tensor 邻居的 tensor。设它到目标方向和另一方向的 bond dimension 乘积分别为 $p$ 和 $q$，dangling legs 的维度乘积为 $o$，则只在 $q o \le p$ 时执行该步，数值判断保留很小的浮点容差。在 dense-FLOP 模型下，每个固定 contraction 对全局最优总 cost 造成的可能劣化不超过该步本身的 cost；它不保证保留无约束的全局最优树。
 
 例如，设置 `builder a rcc`、`build_trials i 8`，会先预处理一次，再从相同的预处理结果生成 8 棵初始树，保留 cost 最低的一棵。四个 RCC 参数只在 `builder=rcc` 时使用。这些选项只控制 `mode=new` 的初始建树，不影响 `load`、`resume`，也不改变两层程序内部的随机重建和 `optimizer_trial`。两个程序共用的参数读取、校验、建树和加载、结果文件输出集中在 [run_common.hpp](source/run_common.hpp)；专有参数、优化循环和曲线格式仍留在各自的 `.cpp` 中。
 
@@ -119,7 +121,7 @@ preprocess           l 1
 
 ### 输出和续算
 
-每次运行输出四个文件：
+每次运行输出五个文件：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -127,6 +129,7 @@ preprocess           l 1
 | `<output_prefix>.snapshot` | 完整树和网络状态，包括预处理分组和 slicing 记录 |
 | `<output_prefix>.csv` | 优化曲线和用时；cost 和张量大小均以 log10 输出 |
 | `<output_prefix>.option` | 实际使用的参数，包括补上的默认值 |
+| `<output_prefix>.preprocess.tsv` | 预处理 contraction 数、预处理总 cost、最终 cost 及二者比值的 log10 |
 
 需要保留之前的结果时，请使用不同的输出前缀。
 

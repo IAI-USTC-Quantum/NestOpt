@@ -60,7 +60,7 @@ The supplied configuration uses NLO(100,6): 1,000 outer steps with target window
 ./build-profile/two_level.out examples/two_level.option
 ```
 
-Both examples enable preprocessing for new runs and optimize the preprocessed window, keeping its fixed contractions intact. The load and resume configurations use the same optimization parameters; loading a contraction order does not restore preprocessing groups, whereas resuming a full snapshot preserves them. These are optimization runs rather than short smoke tests. Reduce the step count or set `time_limit_s` for a quick check.
+Both examples use aggressive preprocessing by default for new runs and optimize the preprocessed window, keeping its fixed contractions intact. The load and resume configurations use the same optimization parameters; loading a contraction order does not restore preprocessing groups, whereas resuming a full snapshot preserves them. These are optimization runs rather than short smoke tests. Reduce the step count or set `time_limit_s` for a quick check.
 
 ### Configuration
 
@@ -77,7 +77,7 @@ size_0               i 16
 step_0               i 10000
 randomness           d 0.01
 exact_connected      l 1
-preprocess           l 1
+preprocess           a aggressive
 ```
 
 Shared options:
@@ -100,8 +100,10 @@ Shared options:
 | `step_0` | One-level steps, or inner steps per two-level trial | 10000 for one-level; 25000 for two-level |
 | `randomness` | Randomness used by the exact solver | 0.01 |
 | `exact_connected` | Require connected contractions in the exact solver | 1 |
-| `preprocess` | Preprocess the network when starting a new run | 1 |
+| `preprocess` | Preprocessing mode for a new run: `none`, `bounded`, or `aggressive` | `aggressive` |
 | `time_limit_s` | Optimization time limit in seconds; 0 means no time limit | 0 |
+
+`none` leaves the input network unchanged. `aggressive` is the historical tensor-size reduction heuristic. `bounded` only contracts a tensor with exactly two distinct tensor neighbors. If the bond products to the target and other neighbor are $p$ and $q$, and the tensor's dangling-leg product is $o$, the contraction is allowed when $q o \le p$, up to a small floating-point tolerance. In the dense-FLOP model, each such fixed contraction bounds the possible increase of the globally optimal total cost by that contraction's own cost; it does not preserve the unconstrained optimum.
 
 For example, `builder a rcc` and `build_trials i 8` build eight RCC candidates after one preprocessing pass. The four RCC parameters are unused with `builder=random`. These options affect only initialization in `mode=new`, not `load`, `resume`, inner random rebuilds, or `optimizer_trial`. Both programs share parameter parsing, common validation, tree initialization/loading, and result-file output in [run_common.hpp](source/run_common.hpp). Their optimizer-specific parameters, optimization loops, and curve formats remain in their respective `.cpp` files.
 
@@ -119,7 +121,7 @@ The one-level example records the initial state, then the first completed step i
 
 ### Results and Continued Runs
 
-Each run writes four files:
+Each run writes five files:
 
 | File | Contents |
 | --- | --- |
@@ -127,6 +129,7 @@ Each run writes four files:
 | `<output_prefix>.snapshot` | Full tree and network state, including preprocessing groups and slicing records |
 | `<output_prefix>.csv` | Optimization curve and elapsed time; costs and tensor sizes are in log10 units |
 | `<output_prefix>.option` | Effective configuration, including defaults |
+| `<output_prefix>.preprocess.tsv` | Preprocessing contraction count, total preprocessing cost, final cost, and their log10 ratio |
 
 Use a different output prefix to retain an earlier run's files.
 

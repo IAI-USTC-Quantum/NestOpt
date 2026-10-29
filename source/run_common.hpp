@@ -59,6 +59,7 @@ inline OPTION::Option read_options(const char* path, const OPTION::Option& progr
 	const auto& mode = option.get<std::string>("mode");
 	if (mode != "new" && mode != "load" && mode != "resume")
 		throw std::invalid_argument("mode must be new, load or resume");
+	(void)nestopt::parse_preprocess_mode(option.get<std::string>("preprocess"));
 	const int size = option.get<int>("size_0");
 	if (size < 3)
 		throw std::invalid_argument("size_0 must be at least 3");
@@ -80,10 +81,8 @@ template <typename Builder>
 void build_initial_tree(nestopt::Agent<>& agent, Builder&& builder,
                         const OPTION::Option& option, std::default_random_engine& rand) {
 	const int trials = option.get<int>("build_trials");
-	if (option.get<bool>("preprocess"))
-		agent.build_tree(nestopt::Preprocess<int>{}, builder, rand, trials);
-	else
-		agent.build_tree(nestopt::NonPreprocess{}, builder, rand, trials);
+	const auto mode = nestopt::parse_preprocess_mode(option.get<std::string>("preprocess"));
+	agent.build_tree(nestopt::Preprocess<int>{mode}, builder, rand, trials);
 }
 
 inline void build_initial_tree(nestopt::Agent<>& agent, const OPTION::Option& option,
@@ -153,8 +152,39 @@ inline void write_result(const OPTION::Option& option, const Result& result) {
 	auto settings = output_file(prefix + ".option");
 	settings << std::setprecision(17) << option;
 	settings.close();
+	const auto preprocessing = result.tree->preprocessing_summary();
+	const bool has_preprocessing = preprocessing.contractions != 0;
+	const double preprocessing_log10 = has_preprocessing ?
+	                                        nestopt::cost_domain::to_log(preprocessing.total_cost) :
+	                                        0.;
+	const double final_log10 = nestopt::cost_domain::to_log(result.tree->contraction_cost());
+	auto preprocessing_output = output_file(prefix + ".preprocess.tsv");
+	preprocessing_output << std::setprecision(17)
+	                     << "configured_mode\tcontractions\tpreprocess_cost_log10\t"
+	                        "final_cost_log10\tlog10_preprocess_fraction\n"
+	                     << option.get<std::string>("preprocess") << '\t'
+	                     << preprocessing.contractions << '\t';
+	if (has_preprocessing)
+		preprocessing_output << preprocessing_log10;
+	else
+		preprocessing_output << "-inf";
+	preprocessing_output << '\t' << final_log10 << '\t';
+	if (has_preprocessing)
+		preprocessing_output << preprocessing_log10 - final_log10;
+	else
+		preprocessing_output << "-inf";
+	preprocessing_output << '\n';
+	preprocessing_output.close();
+	std::cerr << "preprocessing: mode=" << option.get<std::string>("preprocess")
+	          << " contractions=" << preprocessing.contractions << " cost_log10=";
+	if (has_preprocessing)
+		std::cerr << preprocessing_log10 << " log10_fraction=" << preprocessing_log10 - final_log10;
+	else
+		std::cerr << "-inf log10_fraction=-inf";
+	std::cerr << '\n';
 	std::cout << "snapshot: " << prefix << ".snapshot\ntree: " << prefix << ".tree\n"
-	          << "curve: " << prefix << ".csv\noptions: " << prefix << ".option\n";
+	          << "curve: " << prefix << ".csv\noptions: " << prefix << ".option\n"
+	          << "preprocessing: " << prefix << ".preprocess.tsv\n";
 }
 
 } // namespace example

@@ -57,7 +57,7 @@
 
 - **WindowExpansion（展开结果）**：窗口 leaves、internal nodes 和展开时累加的 cost。cost 随选择结果单独返回，不存入 TreeWindow。
 
-- **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。现有 `nestopt::Preprocess<NodeKey>` 可用 avoids 指定不参与吸收的节点；`nestopt::NonPreprocess` 不做预处理。
+- **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `aggressive`，并可用 `avoids` 排除节点。`bounded` 使用双邻居 $q o \le p$ 判据，在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
 
 - **Chooser（选 root 的策略）**：决定选哪个 root。RandomRootChooser 在可选 roots 中均匀选择；BalanceRootChooser 按 `4*L*R/(L+R)^2 + weight_floor` 加权选择，左右规模越接近，权重越大。
 
@@ -168,6 +168,12 @@
   - 维护了什么：以完整树的顶点为 root、working_lat 中各 node 对应的树节点为 leaves，建立 internal nodes。
   - 没有维护什么：不修复树节点数值，不建立本层 leaf_num 和可选 roots，不改变 Agent 的 view。
   - 约定：树已 build，预处理分组的子树仍完整。不做 preprocess 时与 global_window 的范围相同。首次 optimize 尚无当前 view，用 `window.window_cost()` 取得窗口内部 cost；不能直接使用包含预处理代价的 tree_cost。
+
+- **`tree.preprocessing_summary()`**
+  - 目的：报告 working-network frontier 以下被固定的预处理 contractions 数量及其总 contraction cost。
+  - 维护了什么：使用当前 LINEAR/LOG cost domain 的求和操作，累加各个互不重叠 frontier 子树缓存的 `contraction_cost`，返回 `PreprocessingSummary{contractions, total_cost}`。
+  - 没有维护什么：不计入 preprocessing frontier 以上的 builder 或 optimizer contractions，不修复缓存，也不修改树。
+  - 约定：树已 build，预处理子树的累计 cost 是当前值。contractions 为 0 表示预处理 cost 为 0；调用方输出 log10 时应写 `-inf`，不能直接转换内部 additive-zero sentinel。
 
 - **`TreeWindow(tree, root, leaves)`**
   - 目的：如果不取全局窗口，也可以按指定 root 和 leaves 创建窗口。

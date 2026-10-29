@@ -57,7 +57,7 @@
 
 - **WindowExpansion (an expansion result)**: window leaves, internal nodes, and the cost accumulated during expansion. Cost is returned separately from the window and is not stored in TreeWindow.
 
-- **Preprocessor (a preprocessing strategy)**: determines which tensors may be absorbed in advance. `nestopt::Preprocess<NodeKey>` accepts avoids to exclude nodes from absorption; `nestopt::NonPreprocess` performs no preprocessing.
+- **Preprocessor (a preprocessing strategy)**: determines which tensors may be absorbed in advance. `nestopt::Preprocess<NodeKey>` accepts `PreprocessMode::none`, `bounded`, or `aggressive`, plus an optional `avoids` set. `bounded` applies the two-neighbor $q o \le p$ rule and bounds optimal dense-FLOP degradation by the fixed contraction cost; it does not preserve the unconstrained optimum. `NonPreprocess` is the no-op compatibility strategy.
 
 - **Chooser (a root-selection strategy)**: determines which root to select. RandomRootChooser samples uniformly from available roots. BalanceRootChooser samples with weight `4*L*R/(L+R)^2 + weight_floor`; more similar left and right sizes give a larger weight.
 
@@ -168,6 +168,12 @@
   - Maintains: uses the complete tree's top node as root and the tree nodes referenced by working_lat as leaves; establishes internal nodes.
   - Does not maintain: does not repair node values, establish this level's leaf_num counts or available roots, or change Agent's view.
   - Contract: Tree must be built, and preprocessing-group subtrees must remain intact. Without preprocessing, this has the same scope as global_window. Before the first optimize call there is no current view; obtain internal window cost through `window.window_cost()`, not tree_cost, which includes preprocessing costs.
+
+- **`tree.preprocessing_summary()`**
+  - Purpose: report the number and total contraction cost of the fixed preprocessing contractions below the working-network frontier.
+  - Maintains: sums each disjoint frontier subtree's cached `contraction_cost` with the configured LINEAR/LOG cost-domain operation and returns `PreprocessingSummary{contractions, total_cost}`.
+  - Does not maintain: does not include builder or optimizer contractions above the preprocessing frontier, repair caches, or modify the tree.
+  - Contract: Tree must be built and the preprocessing subtrees' cumulative costs must be current. A zero contraction count represents zero preprocessing cost; callers should report its log10 value as `-inf` rather than converting the internal additive-zero sentinel.
 
 - **`TreeWindow(tree, root, leaves)`**
   - Purpose: create a window from an explicit root and leaves instead of obtaining a global window.

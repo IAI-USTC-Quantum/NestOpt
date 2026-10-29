@@ -37,6 +37,11 @@ struct CompactTree {
 	std::vector<Slice> slices;
 };
 
+struct PreprocessingSummary {
+	std::size_t contractions = 0;
+	double total_cost = cost_domain::additive_zero();
+};
+
 // Pair count and one pair per line, then slice count and one (id, log10 dimension) per line.
 inline std::ostream& operator<<(std::ostream& os, const CompactTree& tree) {
 	const auto flags = os.flags();
@@ -343,6 +348,22 @@ template <typename LatType = TensorNetwork> class Tree {
 		if (!tree)
 			throw std::logic_error("contraction_cost requires a built tree");
 		return tree->val.contraction_cost;
+	}
+
+	// Sum the disjoint frozen subtrees below the working-network frontier.
+	PreprocessingSummary preprocessing_summary() const {
+		if (!built)
+			throw std::logic_error("preprocessing_summary requires a built tree");
+		PreprocessingSummary result;
+		for (const auto& [key, node] : working_lat) {
+			const auto* root = node.val;
+			if (root && !root->is_leaf()) {
+				result.contractions += root->val.children_num - 1;
+				result.total_cost = cost_domain::combine_cost(
+				    result.total_cost, root->val.contraction_cost);
+			}
+		}
+		return result;
 	}
 
 	void validate() const {

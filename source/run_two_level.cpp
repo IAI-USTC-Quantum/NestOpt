@@ -18,7 +18,7 @@ namespace {
 OPTION::Option read_options(const char* path) {
 	auto option = example::read_options(path, {
 	    {"size_0", 6}, {"step_0", 25000}, {"size_1", 100}, {"step_1", 1000}, {"optimizer_trial", 5},
-	    {"accept_randomness", 0.01}, {"preprocess", true}});
+	    {"accept_randomness", 0.01}, {"preprocess", std::string("aggressive")}});
 	if (option.get<int>("size_1") < option.get<int>("size_0"))
 		throw std::invalid_argument("size_1 must be at least size_0");
 	if (option.get<int>("step_1") < 0 || option.get<int>("optimizer_trial") < 1)

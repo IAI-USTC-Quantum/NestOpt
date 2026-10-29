@@ -634,6 +634,10 @@ void test_preprocess() {
 	TestTree reduced(chain);
 	reduced.agent.build_tree(preprocessor, ThrowingBuilder{}, rand);
 	auto* reduced_leaf = reduced.tree;
+	const auto summary = reduced.preprocessing_summary();
+	require(summary.contractions == 2 &&
+	            std::abs(ct::cost_domain::to_log(summary.total_cost) - std::log10(40.)) < 1e-6,
+	        "preprocessing summary counts and sums frozen contractions");
 	require(reduced.tree == reduced_leaf && reduced.preprocessed_window().internal_nodes->empty() &&
 	            reduced.global_window().internal_nodes->size() == 2,
 	        "build uses fully preprocessed subtree without another contraction");
@@ -641,7 +645,111 @@ void test_preprocess() {
 	const auto before = isolated.leaves;
 	isolated.agent.build_tree(preprocessor, ct::RandomBuilder{}, rand);
 	require(isolated.leaves == before, "isolated nodes are not absorbed");
+
+	net::Network<double, double> disjoint_pairs;
+	for (const auto* node : {"a", "b"})
+		disjoint_pairs.add(node, std::log10(2.));
+	for (const auto* node : {"c", "d"})
+		disjoint_pairs.add(node, std::log10(3.));
+	disjoint_pairs.add_edge("a", "b", "ab", "ba", std::log10(2.));
+	disjoint_pairs.add_edge("c", "d", "cd", "dc", std::log10(3.));
+	TestTree disjoint(disjoint_pairs);
+	disjoint.agent.build_tree(preprocessor, ct::RandomBuilder{}, rand);
+	const auto disjoint_summary = disjoint.preprocessing_summary();
+	require(disjoint.working_lat.size() == 2 && disjoint_summary.contractions == 2 &&
+	            std::abs(ct::cost_domain::to_log(disjoint_summary.total_cost) - std::log10(5.)) < 1e-6,
+	        "preprocessing summary sums disjoint frozen subtrees without double counting");
 	expect_invalid([&] { TestTree empty(make_isolated_lat(0)); });
+}
+
+net::Network<double, double> make_bounded_preprocess_network(double p, double q, double open = 1.,
+                                                              bool third_neighbor = false) {
+	net::Network<double, double> lat;
+	const double a_extra = 4.;
+	const double b_extra = 4.;
+	lat.add("a", std::log10(p * a_extra));
+	lat.add("b", std::log10(q * b_extra));
+	lat.add("g", std::log10(p * q * open * (third_neighbor ? 2. : 1.)));
+	for (const auto* leaf : {"a1", "a2", "b1", "b2"})
+		lat.add(leaf, std::log10(2.));
+	lat.add_edge("a", "g", "ag", "ga", std::log10(p));
+	lat.add_edge("g", "b", "gb", "bg", std::log10(q));
+	lat.add_edge("a", "a1", "aa1", "a1a", std::log10(2.));
+	lat.add_edge("a", "a2", "aa2", "a2a", std::log10(2.));
+	lat.add_edge("b", "b1", "bb1", "b1b", std::log10(2.));
+	lat.add_edge("b", "b2", "bb2", "b2b", std::log10(2.));
+	if (open > 1.)
+		lat.add_ind("g", "open", std::log10(open));
+	if (third_neighbor) {
+		lat.add("c", std::log10(2.));
+		lat.add_edge("g", "c", "gc", "cg", std::log10(2.));
+	}
+	return lat;
+}
+
+void test_bounded_preprocess() {
+	require(ct::preprocess_mode_name(ct::parse_preprocess_mode("none")) == "none" &&
+	            ct::preprocess_mode_name(ct::parse_preprocess_mode("bounded")) == "bounded" &&
+	            ct::preprocess_mode_name(ct::parse_preprocess_mode("aggressive")) == "aggressive",
+	        "preprocessing mode names round trip");
+	expect_invalid([] { (void)ct::parse_preprocess_mode("safe"); });
+
+	std::default_random_engine rand(17);
+	{
+		TestTree tree(make_bounded_preprocess_network(8., 4., 2.));
+		auto* a = tree.working_lat.at("a").val;
+		auto* g = tree.working_lat.at("g").val;
+		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		                      ct::RandomBuilder{}, rand);
+		require(tree.working_lat.size() == 6 && tree.working_lat.contains("a") &&
+		            !tree.working_lat.contains("g"),
+		        "bounded preprocessing absorbs toward p when p equals q times dangling weight");
+		auto* ag = tree.working_lat.at("a").val;
+		require(ag->left_child == a && ag->right_child == g,
+		        "bounded preprocessing retains the selected target node key");
+		const auto summary = tree.preprocessing_summary();
+		require(summary.contractions == 1 &&
+		            std::abs(ct::cost_domain::to_log(summary.total_cost) - std::log10(256.)) < 1e-6,
+		        "bounded preprocessing reports its forced contraction cost");
+	}
+	{
+		TestTree tree(make_bounded_preprocess_network(8., 4., 3.));
+		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		                      ct::RandomBuilder{}, rand);
+		require(tree.working_lat.size() == 7 && tree.preprocessing_summary().contractions == 0,
+		        "bounded preprocessing rejects q times dangling weight greater than p");
+	}
+	{
+		TestTree tree(make_bounded_preprocess_network(8., 4., 2. * (1. + 5e-8)));
+		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		                      ct::RandomBuilder{}, rand);
+		require(tree.working_lat.size() == 6,
+		        "bounded preprocessing accepts roundoff-sized excess within tolerance");
+	}
+	{
+		TestTree tree(make_bounded_preprocess_network(4., 8.));
+		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		                      ct::RandomBuilder{}, rand);
+		require(tree.working_lat.size() == 6 && tree.working_lat.contains("b") &&
+		            !tree.working_lat.contains("g"),
+		        "bounded preprocessing selects the larger opposite bond");
+	}
+	{
+		TestTree tree(make_bounded_preprocess_network(8., 4., 1., true));
+		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		                      ct::RandomBuilder{}, rand);
+		require(tree.working_lat.size() == 8 && tree.preprocessing_summary().contractions == 0,
+		        "bounded preprocessing requires exactly two distinct tensor neighbors");
+	}
+	{
+		TestTree tree(make_bounded_preprocess_network(8., 4., 2.));
+		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::none},
+		                      ct::RandomBuilder{}, rand);
+		const auto summary = tree.preprocessing_summary();
+		require(tree.working_lat.size() == 7 && summary.contractions == 0 &&
+		            summary.total_cost == ct::cost_domain::additive_zero(),
+		        "none mode leaves the network and preprocessing total unchanged");
+	}
 }
 
 void test_windows() {
@@ -2446,6 +2554,7 @@ int main() {
 		test_build_trials();
 		test_exact_builder_contractions();
 		test_preprocess();
+		test_bounded_preprocess();
 		test_windows();
 		test_global_window();
 		test_agent_work_on();

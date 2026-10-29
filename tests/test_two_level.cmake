@@ -8,7 +8,7 @@ function(run_example name)
 	if(NOT result EQUAL 0)
 		message(FATAL_ERROR "${name} failed: ${result}\n${output}\n${error}")
 	endif()
-	foreach(extension IN ITEMS snapshot tree csv option)
+	foreach(extension IN ITEMS snapshot tree csv option preprocess.tsv)
 		if(NOT EXISTS "${WORK}/${name}.${extension}")
 			message(FATAL_ERROR "missing ${name}.${extension}")
 		endif()
@@ -18,7 +18,7 @@ endfunction()
 file(WRITE "${WORK}/fresh.option"
 	"mode a new\ntensor_file a ${TENSOR}\noutput_prefix a ${WORK}/fresh\nstep_1 i 2\n${parameters}")
 run_example(fresh)
-file(STRINGS "${WORK}/fresh.option" defaults REGEX "^preprocess[ \t]+l[ \t]+1$")
+file(STRINGS "${WORK}/fresh.option" defaults REGEX "^preprocess[ \t]+a[ \t]+aggressive$")
 if(NOT defaults)
 	message(FATAL_ERROR "two-level preprocessing should be enabled by default")
 endif()
@@ -83,7 +83,7 @@ endif()
 
 foreach(builder IN ITEMS random rcc)
 	file(WRITE "${WORK}/${builder}_trials.option"
-		"mode a new\ntensor_file a ${TENSOR}\noutput_prefix a ${WORK}/${builder}_trials\nstep_1 i 2\n${parameters}builder a ${builder}\nbuild_trials i 3\nmax_cluster_size i 4\ncluster_beta d 3\nseed_beta d 0\nsingleton_merge_beta d 100\npreprocess l 1\n")
+		"mode a new\ntensor_file a ${TENSOR}\noutput_prefix a ${WORK}/${builder}_trials\nstep_1 i 2\n${parameters}builder a ${builder}\nbuild_trials i 3\nmax_cluster_size i 4\ncluster_beta d 3\nseed_beta d 0\nsingleton_merge_beta d 100\npreprocess a aggressive\n")
 	run_example(${builder}_trials)
 	file(STRINGS "${WORK}/${builder}_trials.csv" rows)
 	list(GET rows -1 last)
@@ -103,7 +103,8 @@ foreach(bad IN ITEMS "step_0 i nope" "step_0 d 5" "size_0 i -1" "size_0 i 31" "s
 	"optimizer_trial i 0" "accept_randomness d -0.1" "log_interval_s d 0.1"
 	"randomness d -0.1" "time_limit_s d -1" "seed i -1" "unknown i 1" "seed i 4oops" "seed q 4" "seed i" "seed i 4 5"
 	"builder a invalid" "build_trials i 0" "build_trials d 2" "max_cluster_size i 0"
-	"cluster_beta d -1" "seed_beta d -1" "singleton_merge_beta d -1")
+	"cluster_beta d -1" "seed_beta d -1" "singleton_merge_beta d -1"
+	"preprocess a invalid" "preprocess l 1")
 	file(WRITE "${WORK}/invalid.option" "${bad}\n")
 	execute_process(COMMAND "${PROGRAM}" "${WORK}/invalid.option"
 		WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)

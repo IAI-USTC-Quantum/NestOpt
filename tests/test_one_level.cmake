@@ -9,7 +9,7 @@ function(run_example name expected_steps options)
 	if(NOT result EQUAL 0)
 		message(FATAL_ERROR "${name} failed: ${result}\n${output}\n${error}")
 	endif()
-	foreach(extension IN ITEMS snapshot tree csv option)
+	foreach(extension IN ITEMS snapshot tree csv option preprocess.tsv)
 		if(NOT EXISTS "${WORK}/${name}.${extension}")
 			message(FATAL_ERROR "missing ${name}.${extension}")
 		endif()
@@ -22,7 +22,7 @@ function(run_example name expected_steps options)
 endfunction()
 
 # Even when no reporting period elapses, the final step must be written once.
-run_example(fresh 47 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 47\npreprocess l 1\nlog_interval_s d 3600\n")
+run_example(fresh 47 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 47\npreprocess a aggressive\nlog_interval_s d 3600\n")
 file(STRINGS "${WORK}/fresh.csv" rows)
 list(LENGTH rows count)
 if(NOT count EQUAL 3)
@@ -50,7 +50,7 @@ if(NOT result EQUAL 0)
 	message(FATAL_ERROR "${error}")
 endif()
 run_example(continued 23 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 23\n")
-file(STRINGS "${WORK}/continued.option" defaults REGEX "^preprocess[ \t]+l[ \t]+1$")
+file(STRINGS "${WORK}/continued.option" defaults REGEX "^preprocess[ \t]+a[ \t]+aggressive$")
 if(NOT defaults)
 	message(FATAL_ERROR "one-level preprocessing default changed")
 endif()
@@ -92,14 +92,25 @@ run_example(from_pairs 23 "mode a load\ntensor_file a ${TENSOR}\ntree_input a ${
 
 # A smaller TN uses its actual size; a completely preprocessed TN needs no updates.
 file(WRITE "${WORK}/triangle.tn" "linear scale\n3\n2\n2\n2\n3\n2 0 2\n2 0 1\n2 1 2\n")
-run_example(small 7 "mode a new\ntensor_file a ${WORK}/triangle.tn\nstep_0 i 7\npreprocess l 0\n")
+run_example(small 7 "mode a new\ntensor_file a ${WORK}/triangle.tn\nstep_0 i 7\npreprocess a none\n")
+file(STRINGS "${WORK}/small.preprocess.tsv" rows)
+list(GET rows -1 last)
+if(NOT last MATCHES "^none[\t]+0[\t]+-inf[\t]+")
+	message(FATAL_ERROR "none preprocessing summary is incorrect: ${last}")
+endif()
+run_example(bounded 0 "mode a new\ntensor_file a ${WORK}/triangle.tn\nstep_0 i 7\npreprocess a bounded\n")
+file(STRINGS "${WORK}/bounded.preprocess.tsv" rows)
+list(GET rows -1 last)
+if(NOT last MATCHES "^bounded[\t]+1[\t]+")
+	message(FATAL_ERROR "bounded preprocessing summary is incorrect: ${last}")
+endif()
 file(WRITE "${WORK}/pair.tn" "linear scale\n1\n2\n2\n1 0\n1 0\n")
-run_example(preprocessed 0 "mode a new\ntensor_file a ${WORK}/pair.tn\nstep_0 i 7\npreprocess l 1\n")
+run_example(preprocessed 0 "mode a new\ntensor_file a ${WORK}/pair.tn\nstep_0 i 7\npreprocess a aggressive\n")
 file(WRITE "${WORK}/scalar.tn" "linear scale\n0\n1\n0\n")
 run_example(scalar 0 "mode a new\ntensor_file a ${WORK}/scalar.tn\nstep_0 i 7\n")
 
-run_example(random_trials 7 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 7\nbuilder a random\nbuild_trials i 3\npreprocess l 0\n")
-run_example(rcc 7 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 7\nbuilder a rcc\nbuild_trials i 3\nmax_cluster_size i 4\ncluster_beta d 3\nseed_beta d 0\nsingleton_merge_beta d 100\npreprocess l 1\n")
+run_example(random_trials 7 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 7\nbuilder a random\nbuild_trials i 3\npreprocess a none\n")
+run_example(rcc 7 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 7\nbuilder a rcc\nbuild_trials i 3\nmax_cluster_size i 4\ncluster_beta d 3\nseed_beta d 0\nsingleton_merge_beta d 100\npreprocess a aggressive\n")
 run_example(rcc_copy 0 "mode a resume\nsnapshot_input a ${WORK}/rcc.snapshot\nstep_0 i 0\nbuilder a rcc\nbuild_trials i 3\n")
 execute_process(COMMAND "${CHECKER}" --check-resume "${WORK}/rcc.csv" "${WORK}/rcc_copy.csv"
 	RESULT_VARIABLE result ERROR_VARIABLE error)
@@ -111,7 +122,8 @@ foreach(bad IN ITEMS "mode a invalid" "step_0 i nope" "step_0 d 5" "step_0 i -1"
 	"size_0 i 31" "log_interval_s d 0" "log_interval_s d -1" "log_interval_s i 1" "log_interval_s d 1e300"
 	"randomness d -0.1" "time_limit_s d -1" "seed i -1" "size_1 i 100" "accept_randomness d 0.1" "seed i 4oops"
 	"builder a invalid" "build_trials i 0" "build_trials d 2" "max_cluster_size i 0"
-	"cluster_beta d -1" "seed_beta d -1" "singleton_merge_beta d -1")
+	"cluster_beta d -1" "seed_beta d -1" "singleton_merge_beta d -1"
+	"preprocess a invalid" "preprocess l 1")
 	file(WRITE "${WORK}/invalid.option" "${bad}\n")
 	execute_process(COMMAND "${PROGRAM}" "${WORK}/invalid.option"
 		WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
