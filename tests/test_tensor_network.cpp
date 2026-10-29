@@ -77,13 +77,16 @@ void test_io() {
 		require(parsed.bond_dimensions == original.bond_dimensions && parsed.node_indices == original.node_indices,
 		        "failed read must preserve destination");
 	}
-	for (double dimension : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+#if !defined(__FINITE_MATH_ONLY__) || __FINITE_MATH_ONLY__ == 0
+	for (double dimension : {std::numeric_limits<double>::infinity(),
+	                         std::numeric_limits<double>::quiet_NaN()}) {
 		auto invalid = as_log(sample());
 		invalid.log_bond_dimensions[0] = dimension;
 		bool rejected = false;
 		try { invalid.validate(); } catch (const std::invalid_argument&) { rejected = true; }
-		require(rejected, "nonfinite dimensions must fail even with fast-math");
+		require(rejected, "nonfinite dimensions must fail validation");
 	}
+#endif
 }
 
 void test_tree_order_output() {

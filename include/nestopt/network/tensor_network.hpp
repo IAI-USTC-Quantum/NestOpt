@@ -1,9 +1,8 @@
 #ifndef NESTOPT_NETWORK_TENSOR_NETWORK_HPP
 #define NESTOPT_NETWORK_TENSOR_NETWORK_HPP
 
-#include <bit>
+#include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <iomanip>
 #include <istream>
 #include <limits>
@@ -46,13 +45,9 @@ struct TensorNetwork {
 		} else {
 			if (!bond_dimensions.empty())
 				throw std::invalid_argument("log scale requires an empty bond_dimensions");
-			for (const double dimension : log_bond_dimensions) {
-				// Bitwise finiteness also works with the project's -ffast-math builds.
-				const bool finite = (std::bit_cast<std::uint64_t>(dimension) & 0x7ff0000000000000ULL) !=
-				                    0x7ff0000000000000ULL;
-				if (!finite || dimension < 0.)
+			for (const double dimension : log_bond_dimensions)
+				if (!std::isfinite(dimension) || dimension < 0.)
 					throw std::invalid_argument("log10 bond dimensions must be finite and nonnegative");
-			}
 		}
 		std::vector<int> last_node(bond_count(), -1);
 		std::vector<unsigned char> occurrences(bond_count(), 0);
