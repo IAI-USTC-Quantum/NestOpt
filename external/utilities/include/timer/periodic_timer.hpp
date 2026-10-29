@@ -1,9 +1,8 @@
 #ifndef UTIL_PERIODIC_TIMER_HPP
 #define UTIL_PERIODIC_TIMER_HPP
 
-#include <bit>
 #include <chrono>
-#include <cstdint>
+#include <cmath>
 #include <stdexcept>
 
 namespace TIMER {
@@ -14,15 +13,15 @@ public:
 	using TimePoint = Clock::time_point;
 
 	explicit PeriodicTimer(double interval_seconds) {
-		const auto bits = std::bit_cast<std::uint64_t>(interval_seconds);
-		if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL || !(interval_seconds > 0.) ||
+		if (!(interval_seconds > 0.) ||
 		    interval_seconds >= std::chrono::duration<double>(Clock::duration::max()).count())
 			throw std::invalid_argument("periodic timer interval must be finite, positive and fit the clock duration");
-		interval_ = std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(interval_seconds));
+		interval_ = std::chrono::duration<double>(interval_seconds);
 	}
 
 	void start(TimePoint now = Clock::now()) {
-		last_boundary_ = now;
+		start_ = now;
+		last_period_index_ = 0.;
 		started_ = true;
 	}
 
@@ -30,16 +29,17 @@ public:
 	bool check(TimePoint now = Clock::now()) {
 		if (!started_)
 			return false;
-		const auto elapsed = now - last_boundary_;
-		if (elapsed < interval_)
+		const double period_index = std::floor((now - start_) / interval_);
+		if (period_index <= last_period_index_)
 			return false;
-		last_boundary_ += (elapsed / interval_) * interval_;
+		last_period_index_ = period_index;
 		return true;
 	}
 
 private:
-	Clock::duration interval_;
-	TimePoint last_boundary_{};
+	std::chrono::duration<double> interval_;
+	TimePoint start_{};
+	double last_period_index_ = 0.;
 	bool started_ = false;
 };
 

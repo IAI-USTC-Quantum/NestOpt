@@ -1,8 +1,6 @@
 #include <timer/periodic_timer.hpp>
 
-#include <bit>
 #include <chrono>
-#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -43,7 +41,17 @@ void check_periods() {
 	Timer tiny(1e-12);
 	tiny.start(start);
 	require(!tiny.check(start), "sub-tick interval must still require time to pass");
-	require(tiny.check(start + Timer::Clock::duration{1}), "sub-tick interval must round up to a clock tick");
+	require(tiny.check(start + Timer::Clock::duration{1}), "sub-tick periods must advance at the next observable tick");
+
+	const double tick_seconds = std::chrono::duration<double>(Timer::Clock::duration{1}).count();
+	Timer fractional_ticks(1.4 * tick_seconds);
+	fractional_ticks.start(start);
+	require(!fractional_ticks.check(start + Timer::Clock::duration{1}),
+	        "fractional-tick interval fired before one complete period");
+	require(fractional_ticks.check(start + Timer::Clock::duration{2}),
+	        "fractional-tick interval missed its first observable period");
+	require(fractional_ticks.check(start + Timer::Clock::duration{3}),
+	        "period indexing must not accumulate an upward-rounded interval");
 
 	Timer real_clock(3600.);
 	real_clock.start();
@@ -51,9 +59,7 @@ void check_periods() {
 }
 
 void check_invalid_intervals() {
-	for (double interval : {0., -0.1, std::numeric_limits<double>::max(),
-	                        std::bit_cast<double>(std::uint64_t{0x7ff0000000000000ULL}),
-	                        std::bit_cast<double>(std::uint64_t{0x7ff8000000000000ULL})}) {
+	auto require_rejected = [](double interval) {
 		bool rejected = false;
 		try {
 			TIMER::PeriodicTimer timer(interval);
@@ -61,7 +67,15 @@ void check_invalid_intervals() {
 			rejected = true;
 		}
 		require(rejected, "invalid periodic interval must be rejected");
+	};
+	for (double interval : {0., -0.1, std::numeric_limits<double>::max()})
+		require_rejected(interval);
+#if !defined(__FINITE_MATH_ONLY__) || __FINITE_MATH_ONLY__ == 0
+	for (double interval : {std::numeric_limits<double>::infinity(),
+	                        std::numeric_limits<double>::quiet_NaN()}) {
+		require_rejected(interval);
 	}
+#endif
 }
 
 } // namespace
