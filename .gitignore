@@ -12,6 +12,8 @@
 !/include/
 !/include/**/
 !/include/**/*.hpp
+!/include/nestopt/comparison_optimizer/NOTICE
+!/include/nestopt/comparison_optimizer/LICENSE.cotengra
 !/source/
 !/source/**/
 !/source/**/*.cpp
@@ -40,6 +42,7 @@
 !/tests/test_forest.cmake
 !/tests/test_greedy_builder.cmake
 !/tests/test_components.cmake
+!/tests/test_cotengra.cmake
 !/examples/
 !/examples/*.option
 !/tn/

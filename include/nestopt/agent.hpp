@@ -82,9 +82,9 @@ template <typename LatType = TensorNetwork> class Agent {
 		if (const auto it = connectivity_.find(root); it != connectivity_.end())
 			return it->second;
 		bool connected = root->is_leaf();
-		if (!connected && share_index(root->left_child->val, root->right_child->val))
+		if (!connected && share_index(root->left_child->val, root->right_child->val, tree_->flat_edges))
 			connected = (is_connected(root->left_child) && is_connected(root->right_child)) ||
-			            connected_tensor_subnetwork(root);
+			            connected_tensor_subnetwork(root, tree_->flat_edges);
 		connectivity_.emplace(root, connected);
 		return connected;
 	}

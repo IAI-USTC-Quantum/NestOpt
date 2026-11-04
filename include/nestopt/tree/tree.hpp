@@ -376,23 +376,29 @@ template <typename LatType = TensorNetwork> class Tree {
 	bool is_component_separated() const {
 		if (!built || !tree)
 			return false;
-		std::vector<TreeNode*> pending;
+		const auto connected_subtree = [&](const TreeNode* root) {
+			std::vector<const TreeNode*> pending{root};
+			while (!pending.empty()) {
+				const auto* node = pending.back();
+				pending.pop_back();
+				if (node->is_leaf())
+					continue;
+				if (!share_index(node->left_child->val, node->right_child->val, flat_edges))
+					return false;
+				pending.push_back(node->left_child);
+				pending.push_back(node->right_child);
+			}
+			return true;
+		};
+		// Without any outer product, the full tree is already one connected component.
+		if (connected_subtree(tree))
+			return true;
 		try {
-			pending = component_roots();
+			const auto roots = component_roots();
+			return std::all_of(roots.begin(), roots.end(), connected_subtree);
 		} catch (const std::invalid_argument&) {
 			return false;
 		}
-		while (!pending.empty()) {
-			auto* node = pending.back();
-			pending.pop_back();
-			if (node->is_leaf())
-				continue;
-			if (!share_index(node->left_child->val, node->right_child->val))
-				return false;
-			pending.push_back(node->left_child);
-			pending.push_back(node->right_child);
-		}
-		return true;
 	}
 
 	TreeWindow<LatType> component_window(TreeNode* root) {
@@ -499,7 +505,7 @@ template <typename LatType = TensorNetwork> class Tree {
 				pending.pop_back();
 				group.push_back(current);
 				for (const auto& [edge, ind] : nodes.at(current)->inds) {
-					if (ind.edge_size() != 2)
+					if (ind.edge_size() != 2 || !cost_domain::has_connection(ind.val))
 						continue;
 					auto* neighbor = ind.nb_node()->second.val;
 					if (visited.insert(neighbor).second)

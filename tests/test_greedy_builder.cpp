@@ -1,4 +1,5 @@
 #include "nestopt/builders/greedy.hpp"
+#include "nestopt/optimizers/exact.hpp"
 #include "tree_test_support.hpp"
 
 #include <iostream>
@@ -94,7 +95,9 @@ struct Reference {
 		return result;
 	}
 	bool connected(int a, int b) const {
-		return std::ranges::any_of(legs[a], [&](int edge) { return legs[b].contains(edge); });
+		return std::ranges::any_of(legs[a], [&](int edge) {
+			return tn.bond_dimensions[edge] > 1 && legs[b].contains(edge);
+		});
 	}
 	long double score(int a, int b, double costmod) const {
 		return size(output(a, b)) / costmod - costmod * (size(legs[a]) + size(legs[b]));
@@ -156,7 +159,9 @@ Path random_reference(const ct::TensorNetwork& tn, const ct::GreedyBuilder& buil
 	};
 	for (int a = 0; a < tn.node_count(); ++a)
 		for (int b = a + 1; b < tn.node_count(); ++b)
-			add(a, b);
+			for (int edge : ref.legs[a])
+				if (tn.bond_dimensions[edge] > 1 && ref.legs[b].contains(edge))
+					add(a, b);
 	Path path;
 	while (!candidates.empty()) {
 		const auto chosen = *std::min_element(candidates.begin(), candidates.end(),
@@ -219,9 +224,17 @@ void test_scores_and_randomness() {
 	for (int i = 0; i < 3; ++i)
 		add_bond(ones, i, i + 1, 1);
 	std::default_random_engine rand(1);
-	const auto ties = build_path(ones, ct::GreedyBuilder{}, rand);
+	const auto ones_path = build_path(ones, ct::GreedyBuilder{}, rand);
+	check_cold_path(ones, ones_path, 1.);
+	ct::TensorNetwork equal_scores;
+	equal_scores.node_indices.resize(4);
+	for (int i = 0; i < 3; ++i)
+		add_bond(equal_scores, i, i + 1, 2);
+	add_bond(equal_scores, 0, -1, 2);
+	add_bond(equal_scores, 3, -1, 2);
+	const auto ties = build_path(equal_scores, ct::GreedyBuilder{}, rand);
 	require(ties == Path{{0, 1}, {2, 3}, {0, 2}}, "exact ties must retain candidate insertion order");
-	check_cold_path(ones, ties, 1.);
+	check_cold_path(equal_scores, ties, 1.);
 	ct::TensorNetwork scalar;
 	scalar.node_indices.resize(1);
 	require(build_path(scalar, ct::GreedyBuilder{}, rand).empty(), "single scalar needs no contractions");
@@ -291,6 +304,43 @@ void test_agent_integration() {
 	}
 }
 
+void test_unit_bond_components() {
+	ct::TensorNetwork tn;
+	tn.node_indices.resize(3);
+	add_bond(tn, 0, 1, 1);
+	add_bond(tn, 0, -1, 100);
+	add_bond(tn, 1, -1, 100);
+	add_bond(tn, 2, -1, 2);
+	std::default_random_engine rng(71);
+	TestTree tree(tn);
+	tree.agent.build_tree(ct::NonPreprocess{}, ct::GreedyBuilder{}, rng);
+	require(std::abs(ct::cost_domain::to_log(tree.agent.tree_cost()) - std::log10(20200.)) < 1e-7,
+	        "unit bond prevented smallest-first output merging");
+	require(tree.is_component_separated() && tree.component_windows().size() == 3,
+	        "unit bond incorrectly joined effective components");
+	require(!tree.agent.is_connected(tree.tree) && !ct::connected_tensor_subnetwork(tree.tree, tree.flat_edges),
+	        "unit bond incorrectly made an outer product connected");
+	tree.agent.validate_connected_tree();
+	check_cost(tn, tree);
+
+	ct::TensorNetwork pair;
+	pair.node_indices.resize(4);
+	add_bond(pair, 0, 1, 2);
+	add_bond(pair, 1, 2, 1);
+	add_bond(pair, 2, 3, 3);
+	TestTree separated(pair);
+	separated.agent.build_tree(ct::NonPreprocess{}, ct::GreedyBuilder{}, rng);
+	auto components = separated.component_windows();
+	require(components.size() == 2 && separated.is_component_separated(), "unit bridge changed component boundaries");
+	for (auto& component : components) {
+		require(separated.agent.is_connected(component.root), "nonunit bond lost its connectivity");
+		ct::ExactOptimizer exact;
+		exact.randomness = 0.;
+		separated.agent.optimize(component, exact, component.window_cost(), rng);
+	}
+	check_cost(pair, separated);
+}
+
 void test_large_logs_and_validation() {
 	if constexpr (!ct::cost_domain::is_linear) {
 		ct::TensorNetwork tn;
@@ -326,6 +376,7 @@ int main() {
 	try {
 		test_scores_and_randomness();
 		test_agent_integration();
+		test_unit_bond_components();
 		test_large_logs_and_validation();
 		std::cout << "Greedy builder tests passed.\n";
 	} catch (const std::exception& error) {

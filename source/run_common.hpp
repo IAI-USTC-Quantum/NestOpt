@@ -27,6 +27,12 @@
 
 namespace example {
 
+inline std::default_random_engine make_random_engine(int seed) {
+	// Mix adjacent user seeds before initializing engines with correlated first draws.
+	std::seed_seq sequence{0xc07eU, static_cast<unsigned>(seed)};
+	return std::default_random_engine(sequence);
+}
+
 inline void validate_nonnegative(const OPTION::Option& option, std::initializer_list<const char*> keys) {
 	for (const auto* key : keys) {
 		const double value = option.get<double>(key);

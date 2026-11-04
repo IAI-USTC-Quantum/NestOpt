@@ -1,0 +1,19 @@
+algorithm                 a forest
+tensor_file               a tn/peps12_12.txt
+output_prefix             a output/cotengra_forest
+seed                      i 1
+preprocess                a none
+connected_nodes_only      l 1
+restarts                  i 0
+time_limit_s              d 0
+forest_num_trees          i 8
+forest_num_restarts       i 10
+forest_keep_fraction      d 0.5
+subtree_size              i 10
+subtree_maxiter           i 100
+subtree_search           av random bfs
+subtree_select           av random
+subtree_weight           av flops size
+subtree_weight_pwr       dv 2
+secondary_weight          d 0
+log_interval_s            d 0.1

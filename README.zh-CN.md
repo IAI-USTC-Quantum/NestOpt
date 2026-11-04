@@ -149,6 +149,23 @@ const auto& result = forest.result;
 
 种群组织参照 [Cotengra 的 Forest reconfiguration](https://cotengra.readthedocs.io/en/latest/trees.html#subtree-reconfiguration)，已核对本地固定的 0.8.3 源码。这是自己的 C++ 实现，不是调用 Cotengra。现在按时间停止，不预设种群代数；种群代数与程序共用的 `restarts` 是不同概念。候选内部现在直接使用随机 LO，与 Cotengra 的 subtree reconfiguration 不同；还包括 C++ exact kernel、RNG 和串行执行等实现差异。优化目标是 FLOPs。默认参数仅为可运行示例；调优及与官方实现的性能、算法一致性对照另行进行。
 
+### Cotengra 原规则对照
+
+已有 LO、NLO、SA 和 Forest-LO 仍在 `reference_optimizer/`。只有新增的 Cotengra 对照实现放在 `comparison_optimizer/`：`CotengraSubtreeOptimizer`、`CotengraForestOptimizer` 和 `CotengraAnnealingOptimizer`。它们按 Cotengra 0.8.3 的 FLOP 搜索规则移植为 C++，不是调用官方 Python/Rust 程序。
+
+```sh
+./build-profile/cotengra.out examples/cotengra_forest.option
+./build-profile/cotengra.out examples/cotengra_sa.option
+```
+
+使用 `algorithm a forest` 或 `algorithm a sa`。Forest 恢复加权选根、窗口缓存、命中后排除该根、实际 exact 求解后恢复全部候选、每棵候选随机抽取策略，以及固定代数。SA 使用 BFS sweep、局部两次 contraction 的 log2-FLOP 能量和几何降温，返回最后状态。已有 Forest-LO 和 SA 的搜索策略不变。
+
+两个示例都不预处理，按指定次数结束（`time_limit_s=0`）。配对对比时使用 `mode a load`，读取同一份 `tree_input`。`.comparison.tsv` 分别记录初始、返回及历史最好 cost、time-to-best、搜索时间和工作量；`.tree` 保存算法返回状态，`.best.tree` 另存历史最好树。Forest 示例设 `secondary_weight=0`，只比较 FLOPs；默认值 `0.001` 对应 Cotengra 的 size/write 次要评分。支持范围和具体差异见[库文档](docs/reference.zh-CN.md#cotengra-原规则对照优化器)。
+
+2026-11-04 已修正核验发现的 SSA 缓存和 greedy 候选差异。Subtree 缓存改用逻辑 SSA 节点 ID：复制树继承 ID，重建中间节点分配新 ID。Greedy 按 cotengrust 0.2.1 的规则建立初始逐 bond 候选，后续只为不同邻居添加候选，并在搜索中忽略维度为 1 的 bond。重新核验涵盖缓存失效、greedy 抽样、SA 的 move/能量/降温和 Forest 种群选择。这是按官方规则移植的本地实现，不保证相同 seed 的路径一致，也不能代替官方包的速度测量；具体范围见参考文档。
+
+五个 CLI 入口统一通过 `run_common.hpp` 的 `seed_seq` 初始化 RNG，避免连续用户 seed 导致第一次抽样相关。Seed 编号和 optimizer 接口不变，但旧 seed 对应的轨迹会改变；历史实验结果保留不覆盖。配对比较应加载同一份保存的初始树，不能仅依靠相同 seed 编号。
+
 ### 参数配置
 
 每行格式为 `name type value`。类型 `a` 表示字符串，`i` 表示整数，`d` 表示 double，`l` 表示布尔值（`0` 或 `1`）。注释以 `#` 开头。路径相对于运行程序时的目录。
@@ -197,9 +214,9 @@ preprocess           a aggressive
 
 `none` 保持输入网络不变。`aggressive` 是原有的 tensor-size reduction heuristic。`bounded` 只处理恰有两个不同 tensor 邻居的 tensor。设它到目标方向和另一方向的 bond dimension 乘积分别为 $p$ 和 $q$，dangling legs 的维度乘积为 $o$，则只在 $q o \le p$ 时执行该步，数值判断保留很小的浮点容差。在 dense-FLOP 模型下，每个固定 contraction 对全局最优总 cost 造成的可能劣化不超过该步本身的 cost；它不保证保留无约束的全局最优树。
 
-例如，设置 `builder a rcc`、`build_trials i 8`，会先预处理一次，再从相同的预处理结果生成 8 棵初始树，保留 cost 最低的一棵。四个 RCC 参数只在 `builder=rcc` 时使用。这些选项只控制 `mode=new` 的初始建树，不影响 `load`、`resume`，也不改变两层程序内部的随机重建和 `optimizer_trial`。四个程序共用的参数读取、校验、建树和加载、restart 策略、结果文件输出集中在 [run_common.hpp](source/run_common.hpp)；专有参数、优化循环和曲线格式仍留在各自的 `.cpp` 中。`size_0`、`step_0`、`randomness` 和 `exact_connected` 只适用于 LO/NLO；SA 使用上面所选的降温模式，Forest 使用自己的局部求解配置。
+例如，设置 `builder a rcc`、`build_trials i 8`，会先预处理一次，再从相同的预处理结果生成 8 棵初始树，保留 cost 最低的一棵。四个 RCC 参数只在 `builder=rcc` 时使用。这些选项只控制 `mode=new` 的初始建树，不影响 `load`、`resume`，也不改变两层程序内部的随机重建和 `optimizer_trial`。五个程序共用的参数读取、校验、建树和加载、restart 策略、结果文件输出集中在 [run_common.hpp](source/run_common.hpp)；专有参数、优化循环和曲线格式仍留在各自的 `.cpp` 中。`size_0`、`step_0`、`randomness` 和 `exact_connected` 只适用于 LO/NLO；SA 使用上面所选的降温模式，Forest 使用自己的局部求解配置。
 
-`builder a greedy` 使用 [Cotengra Greedy 的评分约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB / greedy_costmod - greedy_costmod * (S_A + S_B)`，其中 `S` 是包含自由脚在内的张量元素数。温度为 0 时选评分最低的相邻张量对；正温度时使用 `sign(s) * ln(abs(s)) - greedy_temperature * Gumbel`，其中 `s=0` 的确定性项定义为 0。每个候选保留自己的扰动，直到任一端点被合并，不是在每一步对所有候选重新做 softmax 采样。多个平行 bond 只形成一个候选；不连通分量先分别缩并，再优先合并最小的两个输出。builder 内部不进行预处理。
+`builder a greedy` 使用 [Cotengra Greedy 的评分约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB / greedy_costmod - greedy_costmod * (S_A + S_B)`，其中 `S` 是包含自由脚在内的张量元素数。温度为 0 时选评分最低的相邻张量对；正温度时使用 `sign(s) * ln(abs(s)) - greedy_temperature * Gumbel`，其中 `s=0` 的确定性项定义为 0。每个候选保留自己的扰动，直到任一端点被合并，不是在每一步对所有候选重新做 softmax 采样。按 cotengrust 0.2.1 的规则，平行 bond 分别产生初始候选；新张量产生后，每个不同邻居只加入一个候选。维度为 1 的 bond 不连接搜索分量，但源网络和 cost 计算保留原状。各分量的输出按大小从小到大合并。builder 内部不进行通用预处理，官方基线应设 `simplify=False`。
 
 两个 Greedy 参数在各次 `build_trials` 中保持固定，不自动调参。正温度会生成不同候选树；零温度重复构建会得到相同的树。这是评分规则的本地实现，不保证与 Cotengra 相同 seed 得到相同路径。只建树、保存结果而不继续优化：
 

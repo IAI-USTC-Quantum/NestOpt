@@ -20,7 +20,7 @@
 namespace nestopt {
 
 // Size-based greedy construction, optionally perturbed by Gumbel noise.
-// Scoring convention: cotengra.pathfinders.path_basic.GreedyOptimizer.
+// Cotengra GreedyOptimizer scoring and cotengrust 0.2.1 candidate rules.
 class GreedyBuilder {
   public:
 	double costmod = 1.;
@@ -70,21 +70,26 @@ class GreedyBuilder {
 			       nodes[candidate.b].version == candidate.b_version;
 		};
 		auto enqueue_neighbors = [&](std::size_t a, bool initial) {
-			// Collapse parallel bonds into one candidate, including dimension-one bonds.
-			std::map<std::size_t, double> shared;
+			std::map<std::size_t, std::pair<double, std::size_t>> shared;
 			for (const auto& [key, ind] : lat.at(nodes[a].key).inds) {
-				if (ind.edge_size() != 2)
+				if (ind.edge_size() != 2 || !cost_domain::has_connection(ind.val))
 					continue;
 				const auto b = slots.at(ind.nb_key());
-				if (!initial || a < b)
-					shared[b] += edge_log_size(ind.val);
+				if (!initial || a < b) {
+					shared[b].first += edge_log_size(ind.val);
+					++shared[b].second;
+				}
 			}
-			for (const auto& [b, log_shared] : shared) {
+			for (const auto& [b, bond] : shared) {
+				const auto [log_shared, multiplicity] = bond;
 				const double log_result = nodes[a].log_size + nodes[b].log_size - 2. * log_shared;
-				const auto [sign, score] = priority(nodes[a].log_size, nodes[b].log_size,
-				                                    log_result, log_costmod, rand);
-				queue.push_back({{sign, score, serial++}, a, b, nodes[a].version, nodes[b].version});
-				std::push_heap(queue.begin(), queue.end(), Later{});
+				// Rust initially samples once per bond, then once per distinct new neighbor.
+				for (std::size_t i = 0; i < (initial ? multiplicity : 1); ++i) {
+					const auto [sign, score] = priority(nodes[a].log_size, nodes[b].log_size,
+					                                    log_result, log_costmod, rand);
+					queue.push_back({{sign, score, serial++}, a, b, nodes[a].version, nodes[b].version});
+					std::push_heap(queue.begin(), queue.end(), Later{});
+				}
 			}
 		};
 		auto merge = [&](std::size_t a, std::size_t b) {

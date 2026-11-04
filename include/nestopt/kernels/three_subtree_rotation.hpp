@@ -31,13 +31,13 @@ inline bool propose_three_subtree_rotation(TreeNode* lower, bool exchange_left,
 	auto* sibling = lower_is_left ? upper->right_child : upper->left_child;
 	auto* exchanged = exchange_left ? lower->left_child : lower->right_child;
 	auto* kept = exchange_left ? lower->right_child : lower->left_child;
-	if (connected && !share_index(sibling->val, kept->val))
+	if (connected && !share_index(sibling->val, kept->val, edges))
 		return false;
 	if (exchange_left)
 		contract_value(proposal.lower_value, sibling->val, kept->val, edges);
 	else
 		contract_value(proposal.lower_value, kept->val, sibling->val, edges);
-	if (connected && !share_index(proposal.lower_value, exchanged->val))
+	if (connected && !share_index(proposal.lower_value, exchanged->val, edges))
 		return false;
 	if (lower_is_left)
 		contract_value(proposal.upper_value, proposal.lower_value, exchanged->val, edges);

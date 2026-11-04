@@ -437,7 +437,7 @@ void test_connectivity_is_not_last_merge() {
 	ct::Tree mixed(ct::TensorNetwork{ct::TensorNetwork::Scale::linear, {2}, {}, {{0}, {}, {0}}});
 	mixed.load_tree({{{0, 1}, {0, 2}}, {}});
 	agent.work_on(mixed);
-	require(ct::share_index(mixed.tree->left_child->val, mixed.tree->right_child->val) &&
+	require(ct::share_index(mixed.tree->left_child->val, mixed.tree->right_child->val, mixed.flat_edges) &&
 	            !agent.is_connected(mixed.tree), "one shared index hid a disconnected descendant");
 }
 
@@ -487,13 +487,13 @@ void test_global_sa_and_forest() {
 	sa.callbacks.output = [&](const auto&, const auto&, const auto&) {
 		require(tree->component_roots() == roots, "upper root filtering allowed a cross-component rotation");
 		for (auto* node : *whole.internal_nodes)
-			require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node), "rotation kept stale connectivity");
+			require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node, tree->flat_edges), "rotation kept stale connectivity");
 	};
 	std::default_random_engine random(29);
 	agent.optimize(whole, sa, whole.window_cost(), random);
 	// Cache must also track changing lower tensor sets and restored paths.
 	for (auto* node : *whole.internal_nodes)
-		require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node), "stale connectivity cache");
+		require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node, tree->flat_edges), "stale connectivity cache");
 	if (!tree->is_component_separated()) {
 		const auto path = tree->compact_tree().contractions;
 		rejects([&] { ct::prepare_connected_search(agent, whole, random); });

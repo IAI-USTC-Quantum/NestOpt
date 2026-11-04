@@ -1,0 +1,14 @@
+The Cotengra comparison optimizers are native C++ adaptations of search
+procedures in Cotengra 0.8.3, by Johnnie Gray and contributors:
+https://github.com/jcmgray/cotengra
+
+Upstream files: cotengra/core.py,
+cotengra/pathfinders/path_simulated_annealing.py, and cotengra/scoring.py.
+Cotengra is distributed under Apache License 2.0; a copy is included as
+LICENSE.cotengra. These files are modified implementations, not official
+Cotengra releases. They use nestopt trees, exact solvers, rotation kernels,
+random-number generators, stopping controls and callbacks.
+
+Upstream SA credits Kalachev, Panteleev and Yung, arXiv:2108.05665, and
+the treesa implementation in OMEinsumContractionOrders.jl by Jin-Guo Liu
+and Pan Zhang.

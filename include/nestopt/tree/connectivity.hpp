@@ -8,8 +8,8 @@
 namespace nestopt {
 
 // Used when an outer-product subtree may be reconnected by tensors above it.
-// Dangling and sliced-away indices do not connect distinct tensor nodes.
-inline bool connected_tensor_subnetwork(const TreeNode* root) {
+// Dangling, dimension-one and sliced-away indices do not connect distinct tensors.
+inline bool connected_tensor_subnetwork(const TreeNode* root, const FlatEdges& edges) {
 	std::vector<const TreeNode*> pending{root};
 	std::vector<std::size_t> parent;
 	std::unordered_map<int, std::size_t> endpoints;
@@ -33,6 +33,8 @@ inline bool connected_tensor_subnetwork(const TreeNode* root) {
 		parent.push_back(index);
 		++components;
 		for (int edge : node->val.flat_inds) {
+			if (!cost_domain::has_connection(edges.edge_weight[edge]))
+				continue;
 			const auto [it, inserted] = endpoints.emplace(edge, index);
 			if (inserted)
 				continue;

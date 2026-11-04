@@ -13,6 +13,18 @@ void require(bool condition, const char* message) {
 		throw std::runtime_error(message);
 }
 
+void test_seed_initialization() {
+	std::size_t first_choices = 0;
+	for (int seed = 1; seed <= 4096; ++seed) {
+		auto rng = example::make_random_engine(seed);
+		auto repeat = example::make_random_engine(seed);
+		require(rng == repeat, "same user seed changed the random stream");
+		first_choices += std::uniform_int_distribution<int>(0, 1)(rng);
+	}
+	require(first_choices > 1800 && first_choices < 2300,
+	        "adjacent seeds have correlated first binary choices");
+}
+
 void test_restarts(int restarts) {
 	ct::TensorNetwork network;
 	network.bond_dimensions = {2, 16};
@@ -70,6 +82,7 @@ void test_restarts(int restarts) {
 	require(!(rows >> extra), "unexpected extra restart row");
 	bool threw = false;
 	try {
+		test_seed_initialization();
 		example::run_restarts(tree.agent, window, -1, summary, [](std::size_t) {
 			throw std::runtime_error("negative restart count invoked the search");
 		});

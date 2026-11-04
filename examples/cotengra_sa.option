@@ -1,0 +1,13 @@
+algorithm                 a sa
+tensor_file               a tn/peps12_12.txt
+output_prefix             a output/cotengra_sa
+seed                      i 1
+preprocess                a none
+connected_nodes_only      l 0
+restarts                  i 0
+time_limit_s              d 0
+sa_tstart                 d 2
+sa_tfinal                 d 0.05
+sa_tsteps                 i 50
+sa_numiter                i 50
+log_interval_s            d 0.1

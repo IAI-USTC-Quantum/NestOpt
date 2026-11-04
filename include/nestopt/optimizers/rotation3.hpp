@@ -92,8 +92,8 @@ class Rotation3Optimizer : public CountedOptimizer {
 				const bool side = std::bernoulli_distribution(0.5)(rand);
 				// Check both directions of a connected move; fixed outer products elsewhere are allowed.
 				const bool valid_start = !connected ||
-				    (share_index(lower->left_child->val, lower->right_child->val) &&
-				     share_index(upper->left_child->val, upper->right_child->val));
+				    (share_index(lower->left_child->val, lower->right_child->val, window.flat_edges) &&
+				     share_index(upper->left_child->val, upper->right_child->val, window.flat_edges));
 				proposed = agent.window_root_allowed(upper) && valid_start &&
 				    propose_three_subtree_rotation(lower, side, window.flat_edges, connected, proposal_);
 				if (proposed) {

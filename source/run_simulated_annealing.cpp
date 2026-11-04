@@ -63,7 +63,7 @@ void write_curve(std::ostream& curve, const char* event, std::size_t run, std::s
 }
 
 example::Result run(const OPTION::Option& option, std::ostream& curve) {
-	std::default_random_engine rand(option.get<int>("seed"));
+	auto rand = example::make_random_engine(option.get<int>("seed"));
 	ct::Agent agent;
 	auto tree = example::initialize_tree(agent, option, rand);
 	agent.work_on(*tree);

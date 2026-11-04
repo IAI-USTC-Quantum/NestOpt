@@ -67,6 +67,9 @@ if(NESTOPT_BUILD_EXAMPLES)
 	add_executable(nestopt_forest source/run_forest.cpp)
 	target_link_libraries(nestopt_forest PRIVATE nestopt::core)
 	set_target_properties(nestopt_forest PROPERTIES OUTPUT_NAME forest.out)
+	add_executable(nestopt_cotengra source/run_cotengra.cpp)
+	target_link_libraries(nestopt_cotengra PRIVATE nestopt::core)
+	set_target_properties(nestopt_cotengra PROPERTIES OUTPUT_NAME cotengra.out)
 endif()
 
 if(NESTOPT_BUILD_TESTS)
@@ -82,7 +85,7 @@ if(NESTOPT_BUILD_TESTS)
 				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_dependencies.cmake)
 		endif()
 	endif()
-	foreach(name IN ITEMS option periodic_timer budget_timer logsum tree_window window_strategies tree_exact tree_ordered tree_slice greedy_builder simulated_annealing restarts forest components)
+	foreach(name IN ITEMS option periodic_timer budget_timer logsum tree_window window_strategies tree_exact tree_ordered tree_slice greedy_builder simulated_annealing restarts forest components cotengra_optimizers)
 		add_executable(test_${name} tests/test_${name}.cpp)
 		target_link_libraries(test_${name} PRIVATE nestopt::core)
 		set_target_properties(test_${name} PROPERTIES OUTPUT_NAME test_${name}.out)
@@ -93,6 +96,13 @@ if(NESTOPT_BUILD_TESTS)
 	target_link_libraries(test_tensor_network PRIVATE nestopt::core)
 	add_test(NAME tensor_network COMMAND test_tensor_network "${CMAKE_CURRENT_SOURCE_DIR}/tn")
 	if(NESTOPT_BUILD_EXAMPLES)
+		add_test(NAME cotengra_program COMMAND ${CMAKE_COMMAND}
+			-DPROGRAM=$<TARGET_FILE:nestopt_cotengra>
+			-DCHECKER=$<TARGET_FILE:test_cotengra_optimizers>
+			-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/peps12_12.txt
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cotengra_program
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cotengra.cmake)
+		set_tests_properties(cotengra_program PROPERTIES TIMEOUT 120)
 		add_test(NAME components_programs COMMAND ${CMAKE_COMMAND}
 			-DONE=$<TARGET_FILE:nestopt_one_level>
 			-DTWO=$<TARGET_FILE:nestopt_two_level>
@@ -106,6 +116,7 @@ if(NESTOPT_BUILD_TESTS)
 			-DTWO=$<TARGET_FILE:nestopt_two_level>
 			-DSA=$<TARGET_FILE:nestopt_simulated_annealing>
 			-DFOREST=$<TARGET_FILE:nestopt_forest>
+			-DCOTENGRA=$<TARGET_FILE:nestopt_cotengra>
 			-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/peps12_12.txt
 			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/greedy_programs
 			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_greedy_builder.cmake)

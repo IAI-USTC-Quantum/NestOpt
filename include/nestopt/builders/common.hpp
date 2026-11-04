@@ -18,7 +18,7 @@ void get_component(typename NetType::NodeType& n, const typename NetType::NodeKe
 	treated.insert(n.key);
 	component.insert(n.key);
 	for (auto& eg : n.inds)
-		if (eg.second.edge_size() == 2 && part.contains(eg.second.nb_key()) &&
+		if (eg.second.edge_size() == 2 && cost_domain::has_connection(eg.second.val) && part.contains(eg.second.nb_key()) &&
 		    !treated.contains(eg.second.nb_key()))
 			get_component<NetType>(eg.second.nb_node()->second, part, treated, component);
 }

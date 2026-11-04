@@ -10,12 +10,15 @@
 
 namespace nestopt {
 
-inline bool share_index(const NodeValue& a, const NodeValue& b) {
+inline bool share_index(const NodeValue& a, const NodeValue& b, const FlatEdges& edges) {
 	auto i = a.flat_inds.begin(), j = b.flat_inds.begin();
 	while (i != a.flat_inds.end() && j != b.flat_inds.end()) {
-		if (*i == *j)
-			return true;
-		if (*i < *j) ++i;
+		if (*i == *j) {
+			if (cost_domain::has_connection(edges.edge_weight[*i]))
+				return true;
+			++i;
+			++j;
+		} else if (*i < *j) ++i;
 		else ++j;
 	}
 	return false;

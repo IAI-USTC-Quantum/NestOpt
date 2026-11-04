@@ -165,7 +165,7 @@ void test_exact_minimum() {
 	int improvements = 0;
 	for (bool connected : {true, false}) {
 		exact.connected = connected;
-		for (int size : {3, 6, 4, 8, 5, 7, 3}) {
+		for (int size : {3, 6, 4, 8, 5, 7, 9, 3}) {
 			for (int trial = 0; trial < 3; ++trial) {
 				TestTree tree(make_lat(size));
 				tree.agent.set_connected_nodes_only(connected);
@@ -185,10 +185,11 @@ void test_exact_minimum() {
 				const double expected = reference_cost(window, connected);
 				std::reverse(window.internal_nodes->begin(), window.internal_nodes->end());
 				const auto nodes = *window.internal_nodes;
-				// Allow an already optimal tree through the zero-randomness strict cap.
-				const double cap = ct::cost_domain::random_threshold(before, 1e-6);
-				require(operations(window).optimize(window, exact, cap, rand), "minimum-cost exact must succeed with cap headroom");
+				require(operations(window).optimize(window, exact, before, rand), "minimum-cost exact must succeed at the current cost cap");
 				near(internal_cost(window), expected, "exact result differs from exhaustive reference");
+				require(operations(window).optimize(window, exact, internal_cost(window), rand),
+				        "zero-randomness exact must retain an optimal tree without caller headroom");
+				near(internal_cost(window), expected, "repeated exact result differs from exhaustive reference");
 				improvements += internal_cost(window) < before;
 				require(window.root == root && tree.tree == root && *window.leaves == leaves &&
 				            window.root->val.flat_inds == boundary, "exact changed root/frontier identity or boundary");
@@ -310,9 +311,7 @@ void test_unchanged_subtrees() {
 		values.push_back(node->val);
 	}
 	// The same merge records must also recognize exchanged children as unchanged.
-	// With zero randomness, the kernel's strict cap would reject equality.
-	const double cap = ct::cost_domain::random_threshold(internal_cost(window), 1e-6);
-	require(operations(window).optimize(window, exact, cap, rand), "repeated exact must succeed");
+	require(operations(window).optimize(window, exact, internal_cost(window), rand), "repeated exact must succeed");
 	for (std::size_t i = 0; i < nodes.size(); ++i) {
 		require(nodes[i]->left_child == children[i].first && nodes[i]->right_child == children[i].second,
 		        "unchanged subtrees must retain their nodes and child order");

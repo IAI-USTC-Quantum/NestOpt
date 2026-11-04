@@ -60,7 +60,7 @@
 
 - **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `aggressive`，并可用 `avoids` 排除节点。`bounded` 使用双邻居 $q o \le p$ 判据，在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
 
-- **GreedyBuilder（初始建树或窗口重建）**：位于 `nestopt/builders/greedy.hpp`。公开参数 `costmod=1`、`temperature=0` 必须有限，且 `costmod>0`、`temperature>=0`。`run(lat, absorb, contract, rand)` 连接全部输入节点并返回最终节点值。使用 [Cotengra 的 size-score 约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB/costmod - costmod*(S_A+S_B)`。`S` 是实际元素数，不是 LINEAR 域内部的平方根 weight；用符号和 log magnitude 比较分数，避免把很大的 LOG 域 size 取指数。零温度直接最小化 `s`，不消耗随机数；正温度最小化 `sign(s)*ln(abs(s)) - temperature*Gumbel`，`s=0` 的 signed-log 项取 0。候选优先级缓存到任一端点改变，严格同分时按插入顺序选择。每对相邻节点只有一个候选，所有平行 bond 一起缩并，自由脚计入张量大小。通过惰性失效的堆，只更新新张量涉及的候选。完成各连通分量后，按输出大小从小到大合并，不再消耗随机数。参数在单次调用中固定，不保存树、种群、预处理策略或跨调用的 RNG/cache；重复构建并按 FLOP cost 取最好使用 `Agent::build_tree(..., build_trials)`，窗口重建使用 `Agent::rebuild_window`。与 `TensorNetwork` 一样不支持自环和超边。这是评分定义的本地实现，不复刻 Cotengra 的候选顺序或随机数流。
+- **GreedyBuilder（初始建树或窗口重建）**：位于 `nestopt/builders/greedy.hpp`。公开参数 `costmod=1`、`temperature=0` 必须有限，且 `costmod>0`、`temperature>=0`。`run(lat, absorb, contract, rand)` 连接全部输入节点并返回最终节点值。使用 [Cotengra 的 size-score 约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB/costmod - costmod*(S_A+S_B)`。`S` 是实际元素数，不是 LINEAR 域内部的平方根 weight；用符号和 log magnitude 比较分数，避免把很大的 LOG 域 size 取指数。零温度直接最小化 `s`，不消耗随机数；正温度最小化 `sign(s)*ln(abs(s)) - temperature*Gumbel`，`s=0` 的 signed-log 项取 0。候选优先级缓存到任一端点改变，严格同分时按插入顺序选择。按 cotengrust 0.2.1 的规则，每条非单位维度的平行 bond 分别加入带独立扰动的初始候选；合并后，每个不同邻居只加入一个候选。选中一对张量后缩并它们之间的全部平行 bond，自由脚计入大小。通过惰性失效的堆，只更新新张量涉及的候选。完成各有效连通分量后，按输出大小从小到大合并，不再消耗随机数。维度为 1 的 bond 不连接搜索分量，但保留在源网络和 cost 计算中。参数在单次调用中固定，不保存树、种群、预处理策略或跨调用的 RNG/cache；重复构建并按 FLOP cost 取最好使用 `Agent::build_tree(..., build_trials)`，窗口重建使用 `Agent::rebuild_window`。与 `TensorNetwork` 一样不支持自环和超边。这是规则层面的本地实现，不复刻 Rust 的哈希遍历次序、float32 精度或随机数流。
 
 - **Chooser（选 root 的策略）**：决定选哪个 root。RandomRootChooser 在可选 roots 中均匀选择；BalanceRootChooser 按 `4*L*R/(L+R)^2 + weight_floor` 加权选择，左右规模越接近，权重越大。
 
@@ -81,6 +81,8 @@
 - **Reference optimizers**：`nestopt/reference_optimizer/` 提供 `LocalOptimizer`、`NestedOptimizer`、`AnnealingOptimizer` 及 `ForestOptimizer<Optimizer>`。每个对象自行持有停止配置、输出/保存回调及调用标识，均通过 `Agent::optimize` 使用；程序层只解析参数、配置算法及文件输出。
 
 Greedy 的评分相减在 `abs(ln(added) - ln(removed)) <= 1e-12` 时按零处理。这个很小的相对消去容差用于避免把真实零点的浮点残差经 signed-log 放大；其余优先级按计算得到的浮点值排序，数学上的同分不保证跨 cost domain 或编译器逐 bit 相同。
+
+2026-11-04 对齐目标为 Rust 后端，不另加 Python 兼容模式。重复三张量等分数测试后，具有两条平行 bond 的张量对被选中次数为本地 2003/4096、Python 2014/4096、Rust 2025/4096，均符合 1/2 的概率。维度为 1 的 bond 测试中，三者的总 cost 均为 20200。通用预处理仍交给调用者，官方基线应设 `simplify=False`。同分处理和数值表示仍有影响：PEPS 24x24 在 `costmod=1`、`temperature=0`、官方 `simplify=False` 下，单次返回的 log10 cost 分别为本地 27.7290、Python 25.6388、Rust 30.7135，第一次选择分歧来自同分候选。这些是未调参的一致性检查，不是性能排名，也不保证同 seed 路径一致。
 
 ## 数据约定
 
@@ -214,7 +216,7 @@ Greedy 的评分相减在 `abs(ln(added) - ln(removed)) <= 1e-12` 时按零处�
 - **`agent.set_connected_nodes_only(value)` / `agent.connected_nodes_only()`**
   - 默认 true，只能在 idle 时设置。true 按 root 下方全部原始 tensors 的连通性筛选局部窗口；false 允许全部满足大小条件的 root。false 时，Exact、Ordered 和 SA 的 `connected` 必须也为 false，由 `agent.validate_connected(connected)` 校验。
   - 外层优化窗口可以不连通：这是选局部 root 的规则，不是对所有 `optimize` 调用的禁令。`choose_sub_window` 自动应用筛选；自行抽样的 optimizer 调用 `agent.window_root_allowed(root)`，rotation 检查 `upper`。
-  - `agent.is_connected(root)` 判断实际张量子网络连通性，能识别外积子树被另一个 tensor 重新连通的情况。缓存随重新绑定、slicing、窗口重建、优化、恢复和节点刷新失效。直接调用 rotation kernel 后，用 `agent.invalidate_connectivity(lower)` 清除变化节点的缓存，并清除候选 root 列表。
+  - `agent.is_connected(root)` 判断有效张量子网络连通性，能识别外积子树被另一个 tensor 重新连通的情况。分量划分、builder 邻接和连通 rotation 检查均忽略维度为 1 的 bond，但保留其 indices 和 cost 计算。缓存随重新绑定、slicing、窗口重建、优化、恢复和节点刷新失效。直接调用 rotation kernel 后，用 `agent.invalidate_connectivity(lower)` 清除变化节点的缓存，并清除候选 root 列表。
   - 对已经绑定且建好的 Tree 开启时检查 `is_component_separated()`；最外层 `optimize`、forest 搜索及程序搜索开始前也做检查。可用 `agent.validate_connected_tree()` 显式检查，关闭开关时该函数不做事。非法结构在 optimizer 执行前抛出 `std::invalid_argument`，嵌套调用不重复扫描整树。
   - 这个开关不负责分配步数、时间或遍历分量。Forest 候选继承开关。绑定和加载不重排输入树，交叉合并分量的输入可在关闭开关后搜索。开启时 optimizer 须维持该结构；默认 `connected=true` 会阻止分量内部外积。
 
@@ -374,6 +376,30 @@ Forest 有自己的 `callbacks`；候选批次通知使用候选 Agent 和相应
 `source/run_forest.cpp` 构造普通的 `LocalOptimizer`，再传给 `ForestOptimizer`。所有候选使用均匀随机选根、随机展开和固定的 `randomness=0.01`，不使用窗口缓存、root 排除或重新激活，也不再按候选切换策略。窗口大小和接受规则直接使用 Local 的实现。
 
 `forest_subtree_size` 设置 Local 的目标窗口大小，`forest_subtree_maxiter` 设置每次子调用的窗口更新次数上限。`time_limit_s` 限制 forest 整体，不改写子调用停止条件。原来的 search/weight/power 列表选项已删除。输出记录更新次数及成功求解窗口数，不再输出缓存相关统计；best 和 time-to-best 对应 forest 收到的候选返回状态。
+
+### Cotengra 原规则对照优化器
+
+只有新增对照实现放在 `nestopt/comparison_optimizer/`；已有 `reference_optimizer/` 类的位置和搜索策略不变。移植依据为 Cotengra **0.8.3** 的 `core.py`、`pathfinders/path_simulated_annealing.py` 和 `scoring.py`，参见官方 [Forest API](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/core/index.html#cotengra.core.ContractionTree.subtree_reconfigure_forest) 和 [SA API](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_simulated_annealing/index.html)。本地 exact solver、RNG、等分数处理和日志开销不同，不能称为运行了官方 Cotengra，也不保证逐步路径一致。
+
+- `cotengra_subtree.hpp`：`CotengraSubtreeOptimizer` 考虑全部内部根，包括只有两个有效叶的窗口；整个输入窗口不超过两个叶时不搜索。选根支持 `random`、`maximum`、`minimum`、`descend`；加权分数使用局部 FLOPs 或输出大小的 `1/weight_power` 次方。展开支持 random/BFS/DFS，遵循 Cotengra 的队列规则。Exact 使用 `randomness=0`。缓存键是窗口叶的逻辑 SSA 节点 ID 集合。重建的中间节点获得新 ID，即使其 tensor 集合不变；选中窗口的根保留 ID。同大小子树按 ID 排序，同权重根按中间节点插入顺序排序。命中后从当前候选表移除该根，实际求解后恢复全部候选。`stop.max_steps` 只计实际求解，不计缓存命中。父候选的 ID、计数器和缓存随复制继承；核对网络、frontier 和整树拓扑后，按后序遍历位置将元数据重新绑定到副本节点。网络、frontier 或树被外部改变后重置上下文；`clear_cache()` 仅清空缓存条目。
+- `cotengra_forest.hpp`：`CotengraForestOptimizer` 默认 8 棵树、10 代（`num_restarts`）、保留一半、窗口大小 10、每个候选最多 100 次求解。每个候选从配置列表分别抽取 search、selection、weight、power，保留的父候选循环复制到下一代；每代只对当代新候选排序。返回最后一代排名最好的树，不用历史最好树替换。`secondary_weight=0.001` 对应 Cotengra 的 FLOPs 加 size/write 次要评分；纯 FLOP 对比设为零。`result.best_cost` 是最后选中候选的 cost，不一定是全程最低 FLOPs。
+- `cotengra_annealing.hpp`：`CotengraAnnealingOptimizer` 使用 `schedule={tstart,tfinal,tsteps,numiter}`。每个温度进行 `numiter` 次 BFS sweep，而不是随机选根的固定步数。能量差为受影响的两次 contraction 的 `log2(new_local_flops)-log2(old_local_flops)`，上坡接受率为 `exp(-delta/T)`。默认从 2 降到 0.05，50 个温度，每个温度 50 次 sweep；单温度取几何中点。允许外积，Agent 必须设 `connected_nodes_only=false`。返回最后链状态，`result.best_cost` 单独记录历史最好值。
+
+三者都自带停止条件和输出/保存回调。Forest 回调带候选标识，subtree 回调收到实际候选 Agent。可选时间上限是附加控制：subtree 在选根之间检查，SA 在 rotation 之间检查，Forest 在完整候选调用之间检查；最后一代未完成时保留其已完成候选。设置时间上限不会取消原有次数上限。
+
+当前移植针对普通张量网络、不切片的 FLOP 对比，不包括联合 slicing 或并行调度。Subtree/Forest 要求窗口内各中间子树连通，且 `connected_nodes_only=true`；不连通网络应传入各连通分量的窗口。对照程序不会因为网络小而自动替换成整分量 exact。未覆盖的模式及官方实现的速度测量仍使用官方包。
+
+`source/run_cotengra.cpp` 提供 `cotengra.out`，使用 `algorithm=forest|sa`；示例为 `examples/cotengra_{forest,sa}.option`。`forest_num_restarts` 是种群代数，共用的 `restarts` 才是从同一初始树重复完整搜索。`time_limit_s=0` 关闭可选时间限制，支持共用的 new/load/resume 模式。`.comparison.tsv` 记录初始、返回和历史最好 log10 cost、time-to-best、搜索时间及工作量（SA 的 rotation 尝试数或 Forest 的 exact 求解数），计时不包含初始化。`.csv` 记录当前值和历史最好值；`.tree`/`.snapshot` 保存算法返回状态，`.best.tree` 另存包含初始树在内的全程最低 FLOP 树。多次完整 restart 时，返回文件选各次返回状态中最低的一棵。历史记录不参与接受或候选筛选。
+
+#### 规则核验（2026-11-04）
+
+修改后重新核验，使用已安装的 Cotengra 0.8.3 和官方 cotengrust 0.2.1 源码包（SHA-256：`ec605f1427e57d788ea2858afb237a1c0cfb6b360612c931c73ff2af4f9646e4`）。本地结果为 `bench_tmp/cotengra_rule_alignment_20261104/results/audit.json`；修改前的结果单独保留在 `bench_tmp/cotengra_rule_audit_20261104/`。这些 benchmark 产物按仓库规则不跟踪，不随库发布。
+
+- 24 组普通零温 greedy 案例，本地、Python、Rust 得到的树和 cost 相同；上述平行 bond 概率和维度为 1 的 cost 检查覆盖了之前发现的反例。
+- 48 组子窗口 cost 与 Python/Rust exact 后端一致；这验证了所选连通窗口的求解，不代表整段选窗轨迹一致。
+- 132 次本地 SA rotation 与官方 move 构造及局部能量逐步核对，另检查 BFS 次序和温度；三张量测试的 4096 次抽样符合 Metropolis 概率。五个 CLI 入口和本地核验程序均使用 `example::make_random_engine(seed)`，内部为 `std::seed_seq{0xc07eU, unsigned(seed)}`。旧 seed 对应的轨迹会改变，配对比较须加载相同的已保存初始树。SA 的核心 move、能量、降温和返回最终状态的规则未改；等大小子树的 SA 排序和随机数流不保证逐步相同。
+- 将本地子调用返回树送入官方 Forest 调度器回放，在纯 FLOP 和默认次要评分下，共 24 次父候选选择及最终返回结果一致；这里只验证种群规则，不验证子优化器或缓存。
+- SSA 缓存回归：先缓存两个叶的窗口，再通过三个叶的更新重建同一棵四张量树，本地和官方默认 SSA 均重新求解父窗口一次；官方可选的 `frozenset[int]` 则跳过它。本地树副本同样保留一次求解、五次命中的行为，验证了重建节点身份和缓存继承。这不等于完整随机搜索逐步一致；外部改变树上下文时清空本地缓存仍是额外保护策略。
 
 ### 停止逻辑：直接求解窗口
 

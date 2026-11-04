@@ -220,8 +220,9 @@ void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
 
 	int total, sub;
 	double this_cost, this_weight, cost_total;
+	// Keep numerical headroom even when randomness is zero.
 	const double soft_cost_cap =
-	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size);
+	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size + 1e-5);
 	const double initial_reject_cost =
 	    cost_domain::random_upper_bound(soft_cost_cap, randomness);
 	const double random_scale =
@@ -323,7 +324,7 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 	const auto* const split_offsets = splits.offsets.data();
 	const auto* const split_values = splits.values.data();
 	const double soft_cost_cap =
-	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size);
+	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size + 1e-5);
 	const double random_scale =
 	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
 	int total, sub, complement;
@@ -419,7 +420,7 @@ void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double
 	int total, sub_choice, max_sub_choice, sub, complement;
 	double this_cost, this_weight, cost_total;
 	const double soft_cost_cap =
-	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size);
+	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size + 1e-5);
 	const double random_scale =
 	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
 	for (int s = 4; s <= size; ++s) {
