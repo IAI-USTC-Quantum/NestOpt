@@ -1,0 +1,16 @@
+mode                       a new
+tensor_file                a tn/peps12_12.txt
+output_prefix              a output/forest
+seed                       i 4
+builder                    a random
+preprocess                 a none
+restarts                   i 0
+
+forest_num_trees            i 8
+forest_keep_fraction        d 0.5
+forest_subtree_size         i 10
+forest_subtree_maxiter      i 100
+forest_connected           l 1
+connected_nodes_only       l 1
+time_limit_s               d 60
+log_interval_s             d 0.1

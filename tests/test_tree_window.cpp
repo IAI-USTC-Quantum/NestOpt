@@ -105,6 +105,8 @@ struct Fixture {
 	ct::TreeNode *a, *b, *c, *d, *left, *right, *root;
 
 	Fixture() {
+		// Structural window tests deliberately exercise outer-product trees too.
+		tree.agent.set_connected_nodes_only(false);
 		PendingTree pending;
 		a = tree.working_lat.at("a").val;
 		b = tree.working_lat.at("b").val;
@@ -1278,6 +1280,7 @@ void check_balance_roots(ct::TreeWindow<net::Network<double, double>>& window, c
 
 void test_balance_roots() {
 	TestTree tree(make_isolated_lat(12));
+	tree.agent.set_connected_nodes_only(false);
 	PendingTree pending;
 	const auto& leaves = tree.leaves;
 	auto* left = pending.join(pending.join(leaves[0], leaves[1]), pending.join(leaves[2], leaves[3]));
@@ -1536,6 +1539,7 @@ void test_frontier_membership() {
 void test_window_size_range() {
 	std::default_random_engine rand(43);
 	TestTree tree(make_isolated_lat(100));
+	tree.agent.set_connected_nodes_only(false);
 	std::vector<std::string> order;
 	for (const auto& [key, node] : tree.working_lat)
 		order.push_back(key);
@@ -1875,6 +1879,7 @@ void test_window_optimize() {
 	failure.tree.validate();
 
 	TestTree chain(make_input_network());
+	chain.agent.set_connected_nodes_only(false);
 	chain.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto outer = chain.global_window();
 	initialize_counts(outer);
@@ -2067,6 +2072,7 @@ void test_incremental_roots() {
 	ct::RandomRootChooser chooser;
 	ct::RandomExpander expander;
 	TestTree tree(make_isolated_lat(32));
+	tree.agent.set_connected_nodes_only(false);
 	std::vector<std::string> order;
 	for (const auto& [key, node] : tree.working_lat)
 		order.push_back(key);
@@ -2298,6 +2304,7 @@ struct ThrowingWindowBuilder {
 
 void test_agent_exception_restore() {
 	TestTree tree(make_input_network());
+	tree.agent.set_connected_nodes_only(false);
 	std::default_random_engine rand(907);
 	tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto global = tree.global_window();
@@ -2510,6 +2517,7 @@ void test_random_frontiers() {
 
 void test_deep_tree_lifetime() {
 	TestTree tree(make_isolated_lat(10000));
+	tree.agent.set_connected_nodes_only(false);
 	PendingTree pending;
 	auto* root = tree.working_lat.at("0").val;
 	for (int i = 1; i < 10000; ++i)

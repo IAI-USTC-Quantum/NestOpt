@@ -1,0 +1,94 @@
+#ifndef NESTOPT_REFERENCE_OPTIMIZER_NESTED_HPP
+#define NESTOPT_REFERENCE_OPTIMIZER_NESTED_HPP
+
+#include "nestopt/reference_optimizer/local.hpp"
+#include "nestopt/builders/random.hpp"
+
+namespace nestopt {
+
+struct NestedProgress {
+	OptimizerEvent event;
+	std::size_t step, trial;
+	bool accepted;
+	double before_cost, proposed_cost;
+	double before_acceptance_cost, proposed_acceptance_cost;
+};
+
+// The builder and inner optimizer together solve the auxiliary contraction problem.
+template <typename InnerOptimizer = LocalOptimizer<>, typename Builder = RandomBuilder,
+          typename LatType = TensorNetwork>
+struct NestedOptimizer : CountedOptimizer {
+	std::size_t size = 100, trial_count = 5;
+	StopCondition stop{1000, {}};
+	double accept_randomness = 0.01;
+	Builder builder;
+	InnerOptimizer inner;
+	RandomRootChooser chooser;
+	RandomExpander expander;
+	OptimizerIdentifier identifier;
+	OptimizerCallbacks<NestedProgress, LatType> callbacks;
+	std::size_t steps_run = 0, attempts = 0, accepted_count = 0;
+
+	bool run(Agent<LatType>& agent, double, std::default_random_engine& rand) {
+		if (size < 3 || trial_count == 0 || !std::isfinite(accept_randomness) || accept_randomness < 0.)
+			throw std::invalid_argument("invalid nested optimizer size, trials or acceptance randomness");
+		auto timer = stop.start();
+		detail::CallbackClock clock;
+		steps_run = attempts = accepted_count = 0;
+		agent.fix_cost(true);
+		const double initial = agent.tree_cost(), component = agent.component_cost();
+		NestedProgress last{OptimizerEvent::start, 0, 0, false, initial, initial, component, component};
+		clock.report(callbacks, last, agent, identifier, true);
+		const auto target = std::min(size, agent.view()->leaves->size());
+		while (target > 2 && !stop.reached(steps_run, timer)) {
+			if (agent.available_nodes(target).empty())
+				break;
+			auto [window, window_cost] = agent.choose_sub_window(chooser, expander, target, rand);
+			const auto saved = agent.back_up(window);
+			auto* root = agent.acceptance_root(window.root);
+			const double before = root->val.contraction_cost, before_tree = agent.tree_cost();
+			for (std::size_t trial = 1; trial <= trial_count && !timer.expired(); ++trial) {
+				Candidate candidate{*this};
+				agent.optimize(window, candidate, window_cost, rand);
+				agent.fix_ancestors(window);
+				const double proposed = root->val.contraction_cost, proposed_tree = agent.tree_cost();
+				const bool accepted = proposed <= before || proposed <= cost_domain::random_threshold(before,
+				    std::uniform_real_distribution<double>(0., accept_randomness)(rand));
+				++attempts;
+				if (!accepted) {
+					agent.restore(window, saved);
+					agent.fix_ancestors(window);
+				} else {
+					++accepted_count;
+				}
+				last = {OptimizerEvent::update, steps_run + 1, trial, accepted, before_tree, proposed_tree, before, proposed};
+				clock.report(callbacks, last, agent, identifier);
+				if (accepted)
+					break;
+			}
+			++steps_run;
+		}
+		agent.fix_cost(true);
+		last.event = OptimizerEvent::finish;
+		clock.report(callbacks, last, agent, identifier, true);
+		return accepted_count != 0;
+	}
+
+  private:
+	struct Candidate : CountedOptimizer {
+		NestedOptimizer& owner;
+		explicit Candidate(NestedOptimizer& optimizer) : owner(optimizer) {}
+		bool run(Agent<LatType>& agent, double, std::default_random_engine& rand) {
+			agent.rebuild_window(owner.builder, rand);
+			if constexpr (requires { owner.inner.identifier = owner.identifier; })
+				owner.inner.identifier = owner.identifier;
+			agent.optimize(*agent.view(), owner.inner, agent.window_cost(), rand);
+			agent.fix_cost();
+			return true;
+		}
+	};
+};
+
+} // namespace nestopt
+
+#endif

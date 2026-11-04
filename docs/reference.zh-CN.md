@@ -47,29 +47,40 @@
 - **Backup（窗口的旧状态）**：保存窗口原来的缩并关系和数值，供拒绝更新后恢复；不保存窗口 leaves 内部。
 
 - **Agent（执行树和窗口操作）**：
-  - `state()`：当前是 idle、build、load、optimize 还是 slice。首次 build_tree、load_tree 和 slice 只允许从 idle 开始；optimize 允许从 idle 或 optimize 开始。duplicate_tree 和 save_tree 只要求已绑定且 Tree 已 build，不切换状态。正常返回或抛异常时恢复进入前的状态。
-  - 所属 Tree：通过 `work_on(tree)` 绑定，或在尚未绑定时通过 `load_tree(is)` 生成并绑定。同一时刻只操作一棵 Tree，同一棵 Tree 同时只能有一个 Agent；空闲时可以换到另一棵同类型的 Tree。
+  - `state()`：idle、build、optimize 或 slice。首次 build_tree 和 slice 只允许从 idle 开始；optimize 允许从 idle 或 optimize 开始。加载归 Tree，不再由 Agent 加载并绑定。正常返回或抛异常时恢复进入前的状态。
+  - 所属 Tree：通过 `work_on(tree)` 绑定整树进行建树；`work_on(tree, component_root)` 把搜索限制在完整的单分量子树内。四个程序开启连通筛选时复用 Agent 分别优化各分量。同一棵 Tree 同时只能有一个 Agent。
   - `has_tree()`：是否仍绑定一棵存活的 Tree。Tree 销毁时自动清空绑定，之后返回 false；Agent 的析构不会再访问该 Tree。Agent 先销毁时也解除绑定，不要求固定的销毁顺序。
   - 首次建树：`build_tree(preprocessor, builder, rand, build_trials=1)` 先预处理 working_lat，再连接预处理后的 leaves；多次构建时保留 cost 最低的树。Tree 本身只保存数据，不提供 preprocess/build 操作。
   - `view()`：正在优化的窗口指针；最外层 optimize 之外为 nullptr。由 optimize 管理，用户不手动切换。
+  - `component_root()`：本次搜索的边界，嵌套切换 window 不改变它。显式绑定分量时，优化窗口不能进入其他分量或分量上方的合并节点。`component_scoped()` 区分分量绑定和一般整树绑定。slice 会使显式分量绑定失效，继续优化前需要重新绑定。
   - 窗口操作：直接实现选子窗口、build、optimize、备份、恢复、数值修复、计数维护和可选 roots 维护，不再转发给 TreeWindow 的操作函数。TreeWindow 只保存窗口数据并提供只读查询；各窗口的可选 roots 仍分别保存在各自窗口中。普通操作针对当前 view，optimize 临时进入子窗口后返回。
-  - cost 和 memory 查询：tree_cost()、tree_memory() 读取树顶的累计缓存，其中 tree_memory() 返回最大 tensor 的实际元素数；window_cost() 现场计算当前 view 的内部 cost。三个接口都不需要参数。查询不修复缓存，也不切换 view。
+  - cost 和 memory 查询：tree_cost()、tree_memory() 读取完整树的累计缓存；component_cost() 读取当前分量的完整累计 cost，包括冻结的 frontier 子树；window_cost() 仅累加当前窗口内部的缩并。查询不修复缓存，也不切换 view。
 
 - **WindowExpansion（展开结果）**：窗口 leaves、internal nodes 和展开时累加的 cost。cost 随选择结果单独返回，不存入 TreeWindow。
 
 - **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `aggressive`，并可用 `avoids` 排除节点。`bounded` 使用双邻居 $q o \le p$ 判据，在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
 
+- **GreedyBuilder（初始建树或窗口重建）**：位于 `nestopt/builders/greedy.hpp`。公开参数 `costmod=1`、`temperature=0` 必须有限，且 `costmod>0`、`temperature>=0`。`run(lat, absorb, contract, rand)` 连接全部输入节点并返回最终节点值。使用 [Cotengra 的 size-score 约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB/costmod - costmod*(S_A+S_B)`。`S` 是实际元素数，不是 LINEAR 域内部的平方根 weight；用符号和 log magnitude 比较分数，避免把很大的 LOG 域 size 取指数。零温度直接最小化 `s`，不消耗随机数；正温度最小化 `sign(s)*ln(abs(s)) - temperature*Gumbel`，`s=0` 的 signed-log 项取 0。候选优先级缓存到任一端点改变，严格同分时按插入顺序选择。每对相邻节点只有一个候选，所有平行 bond 一起缩并，自由脚计入张量大小。通过惰性失效的堆，只更新新张量涉及的候选。完成各连通分量后，按输出大小从小到大合并，不再消耗随机数。参数在单次调用中固定，不保存树、种群、预处理策略或跨调用的 RNG/cache；重复构建并按 FLOP cost 取最好使用 `Agent::build_tree(..., build_trials)`，窗口重建使用 `Agent::rebuild_window`。与 `TensorNetwork` 一样不支持自环和超边。这是评分定义的本地实现，不复刻 Cotengra 的候选顺序或随机数流。
+
 - **Chooser（选 root 的策略）**：决定选哪个 root。RandomRootChooser 在可选 roots 中均匀选择；BalanceRootChooser 按 `4*L*R/(L+R)^2 + weight_floor` 加权选择，左右规模越接近，权重越大。
 
 - **BalanceRootChooser（按左右平衡程度选 root）**：位于 `nestopt/window/root_choosers/balance.hpp`。默认 `local_counts=true`、`weight_floor=0`，对应旧版 local_balance：L、R 分别为左右孩子向下 `floor(目标 size/2)` 层内的可见节点数，孩子本身算第一层，遇到当前窗口 leaf 就停止。目标 size=100 时就是 local N50。设 `local_counts=false` 时，对应旧版 balance，L、R 改为左右子树的当前窗口 leaf 数量。weight_floor 必须非负；设为 0.1 即在每个候选权重上加 0.1。每次选择重新计算权重，只复用临时容器的容量，不保存跨更新的权重结果；不修改计数、树或候选顺序，也不向父节点移动。窗口如何展开仍由 expander 决定。
 
-- **Expander（选窗口形状的策略）**：决定从 root 怎样展开出窗口。现有 RandomExpander 随机拆开可展开节点，直到达到目标 size 或不能再拆。
+- **FlopsRootChooser / SizeRootChooser（加权随机选择 root）**：分别位于 `nestopt/window/root_choosers/flops.hpp` 和 `size.hpp`。score 是节点局部 contraction FLOPs（`this_cost`），或从当前 cost domain 转换得到的中间张量物理大小（`this_weight`），不是累计 cost 或历史 peak size。概率正比于 `score^(1 / weight_power)`；默认 `weight_power=2`，必须为有限正数。通过 log score 归一化避免溢出。每次调用重算权重，不修改节点或候选顺序。支持从已准备的窗口 `run(window,rand)`，也支持程序直接提供非空的 `std::vector<TreeNode*>` 候选列表 `run(roots,rand)`；节点的局部 score 必须有效。共用实现通过具名枚举 `RootWeight::{flops,size}` 区分策略。
+
+- **Expander（选窗口形状的策略）**：决定从 root 怎样展开出窗口。`RandomExpander`、`BFSExpander` 和 `DFSExpander` 分别位于 `nestopt/window/expanders/random.hpp`、`bfs.hpp` 和 `dfs.hpp`。Random 随机拆开可展开节点；BFS 优先访问浅层节点，将当前窗口 leaf 数较少的 child 先入队；DFS 优先深入 leaf 数较多的 child。两种确定性策略以具名枚举 `TraversalOrder::{bfs,dfs}` 选择共用实现，不消耗随机数。三者均在达到目标 size 或 root 的完整 effective frontier 后停止，将当前窗口 leaves 视为不可展开的 opaque tensors，并返回完整的 `WindowExpansion`。仅复用未共享的缓冲区，不覆盖仍被窗口或 expander 副本持有的列表。
 
 - **Optimizer（窗口求解策略）**：提供 `init(agent)`、`run(agent, cost, rand)` 和 `finish(agent, parent)`。run 通过 agent.view() 取得待优化的窗口，返回 bool；cost 由调用者显式传入，Agent 不保存它。init 和 finish 负责计数层的建立与恢复。可以继续选择并优化子窗口，也可以直接求解当前窗口。现有 ExactOptimizer 可配置 randomness 和是否要求连通缩并，其 init 和 finish 不做任何事。
 
 - **OrderedOptimizer（固定顺序求最优括号结构）**：位于 `nestopt/optimizers/ordered.hpp`。默认 `connected=true`，只允许有公共边的两个结果缩并。每次调用先在当前树上随机选择左右孩子的遍历顺序，再用区间 DP 求这个 leaf 顺序下最优的缩并树；不是任意打乱 leaves，也不保证所有顺序中的全局最优。内部保存可复用的临时容器，不保存另一棵树；时间 O(n^3)、空间 O(n^2)。init 和 finish 为空，不切换计数层。一次调用只做一次排序求解，多次迭代由外层 optimizer 组织。
 
 - **CountedOptimizer（普通 optimizer 的计数基类）**：用户编写的普通 optimizer 继承它，只需实现 run。基类的 init 调用 Agent 建立当前窗口计数；finish 调用 Agent 在存在父窗口时恢复父层计数，不修复 cost 或 memory。没有虚函数，也不保存一份计数表。ExactOptimizer 和 OrderedOptimizer 不继承它。
+
+- **Rotation3Optimizer（单温度更新）**：位于 `nestopt/optimizers/rotation3.hpp`，继承 CountedOptimizer。参数为 `temperature`、`stop`、`connected`，内部直接调用三子树 rotation 函数。完整的 `AnnealingOptimizer` 位于 `nestopt/reference_optimizer/annealing.hpp`，负责降温及整轮最优树恢复。
+
+- **Reference optimizers**：`nestopt/reference_optimizer/` 提供 `LocalOptimizer`、`NestedOptimizer`、`AnnealingOptimizer` 及 `ForestOptimizer<Optimizer>`。每个对象自行持有停止配置、输出/保存回调及调用标识，均通过 `Agent::optimize` 使用；程序层只解析参数、配置算法及文件输出。
+
+Greedy 的评分相减在 `abs(ln(added) - ln(removed)) <= 1e-12` 时按零处理。这个很小的相对消去容差用于避免把真实零点的浮点残差经 signed-log 放大；其余优先级按计算得到的浮点值排序，数学上的同分不保证跨 cost domain 或编译器逐 bit 相同。
 
 ## 数据约定
 
@@ -103,11 +114,11 @@
   - 没有维护什么：尚未生成完整缩并树，也未建立窗口层级的 leaf_num 和可选 roots。
   - 约定：输入至少有一个 tensor，不修改输入 TensorNetwork；按 type 转换维度到内部数值域，tensor_id 和 flat edge ID 保留输入数组下标。每条边只能有一端连接一个 tensor（开放指标），或有两端分别连接两个不同的 tensors（待缩并的内部边）。不支持一条边连接三个及以上 tensors 的超边；两端连接同一个 tensor 的自环需在输入前完成求迹。
 
-- **`Agent agent; agent.work_on(tree)`**
-  - 目的：指定后续操作的 Tree。
-  - 维护了什么：记录 Tree，检查它未被其他 Agent 使用。空闲时换到另一棵 Tree，会解除之前的绑定；重复绑定当前 Tree 不做额外处理。Tree 或 Agent 任一析构时解除绑定。
+- **`agent.work_on(tree, component_root)` / `agent.work_on(tree)`**
+  - 目的：绑定整棵 Tree 进行建树和搜索，或显式把优化限制在某个分量。
+  - 维护了什么：记录 Tree 和搜索边界，检查独占绑定；显式分量根必须属于 `tree.component_roots()`。同一 Tree 上重复调用可以切换分量。Tree 或 Agent 任一析构时解除绑定。
   - 没有维护什么：不生成树，不改变 working_lat、leaves、计数或数值，也不设置 view。
-  - 约定：对已有 Tree 操作前先绑定；从完整文件 load 则不需要这一步。Tree 销毁后 has_tree 为 false，访问 tree 或执行依赖树的操作会报错，不会解引用旧指针。只有 idle 时允许 work_on。默认使用 TensorNetwork；保留的旧 net::Network 输入对应 `Agent<LegacyLat>`。
+  - 约定：只有 idle 时允许 work_on。显式分量形式要求 Tree 已建好，且各分量都是完整子树；若输入树交叉合并了尚未完成的分量，则报错而不改写输入。Tree 加载与 Agent 绑定是分开的操作。默认使用 TensorNetwork；旧 net::Network 输入对应 `Agent<LegacyLat>`。
 
 - **`agent.build_tree(preprocessor, builder, rand, build_trials=1)`**
   - 目的：先预处理，再首次生成完整缩并树。
@@ -119,13 +130,13 @@
   - 目的：选一条边，将它固定为某个 index 值；按所有 index 值重复缩并时，总工作量尽可能小。
   - 维护了什么：state 临时变为 slice。对所有仍存在且维数大于 1 的边，比较 `原 bond dimension × 切片后整棵树 cost`，选最小者；从每个节点的 flat_inds 和 working_lat 删除这条边，flat_edges 对应槽位设为单位元，更新所有受影响的 this_weight、this_cost，再从下往上重算整棵树的 contraction_cost 和 hist_max_weight。记录并返回 Slice{edge, log_dimension}，最后 state 回到 idle。
   - 没有维护什么：不改变树的连接、节点地址、全局 leaves、children_num 或 leaf_num，不优化新的缩并顺序，不恢复或重写以前的 Backup。
-  - 约定：Agent 已绑定且 idle，Tree 已 built；this_cost、this_weight 和 indices 正确，累计缓存允许尚未修复。和旧 slice 一样，候选包含内部边和开放指标，也包含 preprocess 子树里的边。没有可切的边时抛异常，不修改树。切边后可继续优化现有窗口，但要重新取得 cost，不能再使用切边前的 Backup。
+  - 约定：Agent 已绑定且 idle，Tree 已 built；this_cost、this_weight 和 indices 正确，累计缓存允许尚未修复。候选包含内部边、开放指标和 preprocess 子树里的边。没有可切的边时抛异常，不修改树。切边后重新取得 cost 和分量根，显式分量绑定必须重新建立，旧 Backup 不可再用。分量被切开后，当前树不一定仍具有逐分量完成的结构，可能需要显式重建后才能继续分量优化。
 
-- **`agent.compact_tree()`**
+- **`tree.compact_tree()` / `agent.compact_tree()`**
   - 目的：取得整棵当前缩并树的结构，返回独立的 CompactTree。
   - 维护了什么：按原始 tensor 编号导出完整缩并关系，并复制全部切边的 bond ID 和原维度的 log10；即使 Agent 正在优化一个子窗口，返回的仍是整棵树。
   - 没有维护什么：不修改树、Agent 状态或窗口，不读取或修复 cost、memory 和计数；树后续变化不会修改已返回的列表。
-  - 约定：Agent 已绑定且 Tree 已 build。切边后返回每个切片共用的树结构，切边记录包含在返回对象的 slices 中。
+  - 约定：Tree 已 build；通过 Agent 调用时还要求已绑定。切边后返回每个切片共用的树结构，切边记录包含在返回对象的 slices 中。
 
 - **`auto saved = agent.duplicate_tree()`**
   - 目的：取得整棵 Tree 的独立副本，供之后恢复或另行优化。
@@ -145,17 +156,27 @@
   - 没有维护什么：不修改任何已有 Tree，不绑定 Agent，不修复文件中的累计 cost 或 memory。
   - 约定：包含 `tree/io.hpp`；损坏、截断或空树文件会报错。支持版本 1，读取时从完整树恢复原始 leaves，保留原文件的预处理分组。
 
-- **`tree = agent.load_tree(*saved)` / `tree = agent.load_tree(is)`**
-  - 目的：从另一棵 Tree 或输入流生成并绑定一棵新树。
-  - 维护了什么：state 临时变为 load。从 Tree 加载时先 duplicate，不消耗或修改源 Tree；从流加载时直接读取，不额外复制。保留原始 leaves、预处理后的 working_lat、flat_edges 和切边记录，重算整棵树的 contraction_cost 和 hist_max_weight，包括预处理后的 leaves 以下的子树。返回独立拥有数据的 unique_ptr，built=true，并绑定 Agent，结束后回到 idle。
-  - 没有维护什么：不修改任何已有 Tree，不重算 this_cost、this_weight、indices 或计数，不恢复随机数或优化器状态。
-  - 约定：Agent idle 且未绑定 Tree，源 Tree 要求已 build。输入的 this_cost 和 this_weight 应正确，累计缓存允许过期；修复不依赖 leaf_num。返回的树销毁后自动解除 Agent 绑定。读取失败后 Agent 仍未绑定。
+- **`tree.fix_cost()`**
+  - 目的：读取或复制 Tree 后，修复累计 cost 和最大张量大小。
+  - 维护了什么：遍历完整树，重算 contraction_cost 和 hist_max_weight，包括冻结的预处理子树；不依赖临时 leaf_num 计数。
+  - 没有维护什么：不重算 this_cost、this_weight、indices 或计数，不绑定 Agent，不恢复优化器或 RNG 状态。
+  - 约定：Tree 已 built，局部数值正确；包含 `tree/io.hpp`。原来的 Agent load 改为 `Tree<>::read(input)` 或 `source.duplicate()`，再调用 `tree->fix_cost()` 和显式 `agent.work_on(*tree, root)`。
 
-- **`agent.load_tree(compact_tree)`**
-  - 目的：按给定缩并顺序建立当前 Tree。
-  - 维护了什么：连接原始 tensor 节点，按输入 bond ID 恢复切边，计算 indices、this_weight、this_cost、contraction_cost、hist_max_weight 和叶节点计数。成功后 built=true；Tree 对象和 Agent 绑定不变。
+- **`tree.load_tree(compact_tree)`**
+  - 目的：按给定缩并顺序建立尚未建好的 Tree，不依赖 Agent。
+  - 维护了什么：连接原始 tensor 节点，按输入 bond ID 恢复切边，计算 indices、this_weight、this_cost、contraction_cost、hist_max_weight 和叶节点计数。成功后 built=true。
   - 没有维护什么：不执行 preprocess 或随机 builder，不恢复原来的 preprocess 分组、随机数或优化器状态，不建立窗口的可选 roots。
-  - 约定：Agent 已绑定且 idle，Tree 由原始 TN 构造且未 build；输入 pair 使用原始 tensor ID，结果继承左侧 ID。全局 leaves 保持为原始 tensors。文件省略 slice 部分时视为未切边。
+  - 约定：包含 `tree/io.hpp`；Tree 由原始 TN 构造且未 build。输入 pair 使用原始 tensor ID，结果继承左侧 ID。全局 leaves 保持为原始 tensors。文件省略 slice 部分时视为未切边。
+
+- **`tree.component_roots()` / `tree.component_window(root)` / `tree.component_windows()`**
+  - 目的：识别 working TN 的连通分量，取得各分量的优化窗口。
+  - 维护了什么：按 working network 的双端边计算连通性，将预处理子树视为不可展开的 tensor；dangling legs 不连接分量。各分量 frontier 保持原 working frontier 的顺序。分量必须在树中对应完整子树，上方保留显式的跨分量合并。
+  - 没有维护什么：不重排加载的树，不改变上方合并，不修复 cost，不绑定 Agent。
+  - 约定：Tree 已 built；交叉合并未完成分量的输入树会被拒绝。切边等改变连通性后重新查询；返回的指针和窗口不能超过节点的生命周期。
+
+- **`tree.is_component_separated()`**
+  - 判断每个连通分量是否对应完整子树，且内部只有连通缩并，跨分量外积只出现在顶部。先外积、之后再由其他 tensor 接回的分量内部结构不满足该条件。
+  - 检查包含冻结的预处理子树，dangling indices 不连接分量。未建树或结构不符合时返回 false；不修改树、缓存或 Agent 绑定。这个结构性质不规定顶部合并的大小顺序。
 
 - **`tree.global_window()`**
   - 目的：取得覆盖全部原始 tensors 的窗口，以完整树的顶点为 root、Tree.leaves 为窗口 leaves。
@@ -181,11 +202,29 @@
   - 没有维护什么：不修复树节点的数值，不建立本层 leaf_num 和可选 roots，也不改变 Agent 的 view。
   - 约定：树已 build，窗口 leaves 非空且满足窗口范围约束；构造窗口不计算 cost。
 
-- **`agent.optimize(global, optimizer, cost, rand)`**
-  - 目的：将全局优化交给 optimizer，直接开始整个过程。
+- **`agent.optimize(window, optimizer, cost, rand)`**
+  - 目的：在当前绑定范围内，对整树或局部窗口运行 optimizer。
   - 维护了什么：设置当前 view、清除旧候选表，依次调用 optimizer.init(agent)、optimizer.run(agent, cost, rand)、optimizer.finish(agent, nullptr)，返回 run 的 bool；最外层结束时 view 变回 nullptr。计数由 optimizer 维护，cost 原样传递，不保存、不重新计算。
   - 没有维护什么：不额外修复累计数值，不自动接受或恢复树。
-  - 约定：Tree 已 built，Agent 当前为 idle 或 optimize；global 属于同一 Tree，范围有效。操作期间 state=optimize，结束或抛异常后恢复原状态。optimizer 对当前 view 工作。下面的嵌套逻辑和最底层 exact 使用同一个接口，不需要额外的进入或退出调用。
+  - 约定：Tree 已 built，Agent 当前为 idle 或 optimize；window 属于同一 Tree，位于绑定分量和当前父窗口之内。release 构建也检查根节点边界。操作期间 state=optimize，结束或抛异常后恢复原状态。嵌套逻辑和最底层 exact 使用同一个接口。
+
+- **`agent.component_cost()`**
+  - 读取显式绑定分量根的累计 contraction_cost，包含冻结的 frontier 子树；整树绑定时返回整树 cost，不修复缓存。局部更新或恢复后，读取整树 cost 前需刷新祖先缓存。
+
+- **`agent.set_connected_nodes_only(value)` / `agent.connected_nodes_only()`**
+  - 默认 true，只能在 idle 时设置。true 按 root 下方全部原始 tensors 的连通性筛选局部窗口；false 允许全部满足大小条件的 root。false 时，Exact、Ordered 和 SA 的 `connected` 必须也为 false，由 `agent.validate_connected(connected)` 校验。
+  - 外层优化窗口可以不连通：这是选局部 root 的规则，不是对所有 `optimize` 调用的禁令。`choose_sub_window` 自动应用筛选；自行抽样的 optimizer 调用 `agent.window_root_allowed(root)`，rotation 检查 `upper`。
+  - `agent.is_connected(root)` 判断实际张量子网络连通性，能识别外积子树被另一个 tensor 重新连通的情况。缓存随重新绑定、slicing、窗口重建、优化、恢复和节点刷新失效。直接调用 rotation kernel 后，用 `agent.invalidate_connectivity(lower)` 清除变化节点的缓存，并清除候选 root 列表。
+  - 对已经绑定且建好的 Tree 开启时检查 `is_component_separated()`；最外层 `optimize`、forest 搜索及程序搜索开始前也做检查。可用 `agent.validate_connected_tree()` 显式检查，关闭开关时该函数不做事。非法结构在 optimizer 执行前抛出 `std::invalid_argument`，嵌套调用不重复扫描整树。
+  - 这个开关不负责分配步数、时间或遍历分量。Forest 候选继承开关。绑定和加载不重排输入树，交叉合并分量的输入可在关闭开关后搜索。开启时 optimizer 须维持该结构；默认 `connected=true` 会阻止分量内部外积。
+
+- **`prepare_connected_search(agent, window, rand)`**
+  - 包含 `nestopt/component_search.hpp`。搜索前检查分量分离结构，只重建跨分量顶部，每次按元素数取当前最小的两个输出合并。不消耗随机数，不进入分量内部。
+  - 要求 Agent 为 idle、绑定整树，且传入的整树窗口暴露全部跨分量合并。复用原内部节点池和全局 root，修复顶部 cost、最大张量大小，并刷新传入窗口的节点和候选缓存。分量内部的数值和连接不变。返回顶部 child 连接是否改变；关闭筛选时直接返回 false。
+  - 四个程序在保存初始 restart 快照、记录初始 cost 之前调用一次，零步运行也执行。随后各分量搜索保持顶部不变。最小优先不声称保证全局 FLOP 最优。
+
+- **`agent.acceptance_root(root)`**
+  - 开启筛选时，返回所选 root 在当前 view 内最高的连通祖先；对整树 view 中逐分量完成的起点，这就是对应分量根。关闭筛选时返回当前 view 的 root。NLO 和 SA 采用它的累计 cost 判断接受，程序日志和最终最优结果仍使用整树 cost。调用前相关累计缓存必须正确。
 
 - **`agent.tree_cost()`**
   - 目的：读取整棵树的累计缩并 cost。
@@ -219,7 +258,7 @@
   - 目的：从当前窗口中选择一个子窗口，先由 chooser 选 root，再由 expander 展开。
   - 维护了什么：必要时按现有 leaf_num 建立可选 roots；生成子窗口的 root、leaves、internal_nodes，以 std::pair<TreeWindow, double> 返回窗口及展开时累加的内部 cost，不做额外遍历。
   - 没有维护什么：不初始化或修复 leaf_num，不修复节点的 indices 或 cost/weight；leaf_num 仍属于父窗口层。
-  - 约定：size 至少为 2。候选 root 至少覆盖 `max(floor(0.8*size),3)` 个父层 leaves，size=2 时至少覆盖 2 个；无候选时报错。实际子窗口 leaf 数为目标 size 与所选 root 父层 leaf 总数的较小值。chooser 实现 `run(window,rand)`，从 window.available_nodes() 返回一个节点；expander 实现 `run(window,root,size,rand)`，返回完整 WindowExpansion。两种策略可独立组合。
+  - 约定：size 至少为 2。通常候选 root 至少覆盖 `max(floor(0.8*size),3)` 个父层 leaves，size=2 时至少覆盖 2 个，并通过 `window_root_allowed`。当前窗口不连通且开启筛选时，大小门槛不超过最大连通 root 的 leaf 数（size>2 时门槛仍至少为 3），使大窗口配置也能处理较小分量。无候选时报错，程序会提前检查并正常结束。实际子窗口 leaf 数为目标 size 与所选 root 父层 leaf 总数的较小值。chooser 实现 `run(window,rand)`，从 window.available_nodes() 返回节点；expander 实现 `run(window,root,size,rand)`，返回完整 WindowExpansion。
 
 - **`agent.back_up(sub_window)`**
   - 目的：保存子窗口，供拒绝更新后恢复。
@@ -262,6 +301,79 @@
   - 维护了什么：更新当前 view 的 leaves 和 internal_nodes，清除旧候选表，并建立新 frontier 的 leaf_num。
   - 没有维护什么：不修复节点数值，不重新计算 cost，不同步 Tree.leaves 或其他窗口的列表。
   - 约定：新 leaves 是有效 frontier；它只改变窗口范围，不修改树结构，也不执行 coarse 算法。窗口范围改变后，旧 cost 不代表新范围的内部 cost。嵌套 optimize 返回前要保留传入窗口的 frontier；不同 frontier 的独立优化可以创建另一个窗口，交给下一次最外层 optimize。
+
+### 模拟退火
+
+`Rotation3Optimizer` 在一个固定 `temperature` 下执行 NNI 尝试，自行检查 `stop.max_steps` 和 `stop.time_limit_s`。每次从窗口中除 root 外的 internal nodes 均匀选一个，对应一条 internal parent-child edge，再均匀选一个 child 与 sibling 交换。同一条 edge 和同一个 child 方向可以逆转此变换。局部 rotation 的 root `upper` 必须通过 `agent.window_root_allowed`。`connected=true` 时，重排前后的两个局部缩并都必须有公共指标，保证正反方向适用同一限制。不合要求的尝试计为拒绝，不重抽。分量分离的起始树允许固定的顶部外积，但分量内部外积不满足 `connected_nodes_only=true` 要求的结构。
+
+接受能量为 $E=\log_{10}F$，其中 $F$ 是 `agent.acceptance_root(upper)` 的累计 cost，包含固定的 frontier 子树 cost。开启筛选时不纳入无关分量，关闭时使用当前窗口的完整 cost。Metropolis 接受下降及相等的 cost，上坡接受概率为 $\exp[-(E'-E)/T]$；温度为 0 时只接受不增大的 proposal。LINEAR 和 LOG 构建均采用此定义。统一接口中的 `cost` 参数未使用；SA 在开始时修复当前窗口的累计缓存，frontier 子树的值需事先正确。Observer 的 cost、`final_cost` 和降温过程的最优树选择仍针对完整的当前窗口。
+
+`nestopt/kernels/three_subtree_rotation.hpp` 中的 rotation 是直接调用的内联函数，不是 Optimizer。`propose_three_subtree_rotation` 使用可复用的 `ThreeSubtreeRotation` 临时对象计算候选，不改树；`rotation_cost` 沿受影响的祖先路径算到指定 root；`apply_three_subtree_rotation` 接受候选并修复这段路径的 cost/max-size 缓存，随后该 proposal 失效。每次 proposal 不构造小窗口、不遍历整个窗口，也不备份树。选中的 lower 必须是 internal node，且其 internal parent 也在窗口内；提案与写回之间树不能改变。root/frontier 地址、总 boundary 和 internal-node pool 保持不变。直接调用 kernel 时，由调用者维护可选 root 列表。
+
+SA 接受变换后清除当前窗口的可选 root 列表，维护累计缓存，在回调及返回前修复祖先，返回时恢复上层计数。`stats` 记录尝试数、合法 proposal 数、接受数和上坡接受数。自身 `stop` 支持步数和时间上限，不需要外部停止回调。独立的 `callbacks.output`、`callbacks.save` 接收进度、真实 Agent 及可选 forest 标识，各自配置频率；`Rotation3Update::event` 区分开始、更新和结束。回调不能修改树。`run` 返回是否接受过 proposal，留下最后的 Markov-chain 状态，供下个温度继续；降温和整轮 best 恢复由 `AnnealingOptimizer` 负责。
+
+```cpp
+#include "nestopt/reference_optimizer/annealing.hpp"
+
+nestopt::AnnealingOptimizer annealing;
+annealing.schedule.mode = nestopt::AnnealingMode::fixed_temperature_count;
+annealing.schedule.temperature_steps = 100;
+annealing.stop.time_limit_s = 60.;
+agent.optimize(window, annealing, window.window_cost(), rand);
+const auto& result = annealing.result;
+```
+
+`AnnealingOptimizer` 自带两种模式，均要求有限的 `stop.time_limit_s`。`fixed_temperature_count` 将时间均分给 `schedule.temperature_steps` 个几何降温点，每个温度的 Rotation3Optimizer 按自己的时间上限停止，不限步数。`fixed_steps_per_temperature` 每个温度最多尝试 `schedule.updates_per_temperature` 步，温度乘以 `schedule.cooling_factor`，直到自身总时间耗尽；最后一个温度可因时间不足提前结束。后一模式忽略 `temperature_steps` 和 `final_temperature`，不重新升温；温度下溢到零后仍继续到时间耗尽。可选 `stop.max_steps` 限制整轮累计尝试数。
+
+各温度从上一温度的最后状态继续，整轮记录每次严格改善并在结束时恢复 best，修复 cost 后再触发最终保存。它与 Rotation3Optimizer 分别拥有自己的回调、频率和 identifier；外层回调使用 `AnnealingProgress::event` 区分整轮开始、更新及结束，`temperature_finished` 标记温度批次结束，更新包含累计步数和 best cost。forest 将完整退火调用视为原子操作，不改写它的停止设置。程序参数解析及输出衔接在 `source/run_simulated_annealing.cpp`；库根目录不再另设调用封装。
+
+完整搜索的 restart 属于应用层策略，由 `source/run_common.hpp` 中共用的普通函数 `example::run_restarts` 实现，不属于 `AnnealingSchedule` 或某个 Optimizer。LO、NLO、SA 和 Forest 都调用这个外层函数。它在每次额外搜索前恢复原始树，最后恢复各次返回结果中 cost 最低的一棵。搜索回调自行管理 optimizer 和随机数流，返回时须保持 cost 缓存正确、窗口 root/node pool/frontier 不变。程序参数 `restarts` 表示额外搜索次数（默认 0），步数和时间上限均按单次搜索配置；`.restarts.tsv` 记录各次 cost、选中的最好结果编号及累计用时。
+
+### Reference Optimizers
+
+`nestopt/reference_optimizer/local.hpp` 中的 `LocalOptimizer<LatType, Chooser, Expander>` 重复选择窗口并调用 ExactOptimizer。Chooser 和 Expander 默认分别为 `RandomRootChooser` 和 `RandomExpander`；可在构造时指定，例如 `LocalOptimizer local(FlopsRootChooser{}, BFSExpander{});`，策略类型自动推导。两者作为 `chooser` 和 `expander` 成员保存，整个调用使用这一组策略。`nested.hpp` 中的 `NestedOptimizer<InnerOptimizer, Builder, LatType>` 选择较大窗口，使用 builder 和 inner optimizer 构造候选，再按原来的随机阈值接受或恢复；窗口选择、trial 和接受逻辑不变。小于等于 16 的连通分量执行一次 exact，仍由程序层决定，不嵌入这些通用 optimizer。
+
+每个 optimizer **自己拥有** `StopCondition stop`。`max_steps` 和 `time_limit_s` 都可选，只设一种或同时设置均可，先达到者停止；`0` 表示不做更新，`std::nullopt` 才表示不限制。运行时的计步和 timer 是每次调用新建的局部状态，不随候选继承。Local 的步数是窗口更新次数，Nested 是外层窗口次数，Forest 是完整子调用次数。NLO 的 inner 也有自己的停止条件；外层在候选 trial 之间检查时间，不打断已开始的 inner 调用。
+
+`callbacks.output` 和 `callbacks.save` 独立可选，签名为 `void(const Progress&, const Agent<LatType>&, const OptimizerIdentifier&)`。各自的 `output_interval_s`、`save_interval_s` 默认为 0，即每次进度通知；开始和结束强制通知。进度中的 `OptimizerEvent::{start,update,finish}` 区分阶段。调用前修复 cost，保存回调可以直接使用传入 Agent 的 `save_tree`，不要捕获原始输入树或修改正在运行的树。关闭回调不影响接受、备份、恢复及最终 cost 修复。回调只在同步调用期间借用 Agent，不应保留其引用到候选销毁以后。
+
+`OptimizerIdentifier` 是 `ForestPosition{generation, tree}` 的路径，独立调用默认空。Forest 给每个候选设置从 0 开始的代数和树编号；嵌套 Forest 再追加一层。它是一次 forest 运行内部的调用标识，不是跨 restart 或进程的全局 ID；程序可在回调中补上 run/component 或输出目录。标识不参与采样、接受或排序。
+
+### 通用串行 Forest
+
+`nestopt/reference_optimizer/forest.hpp` 提供完整的 `ForestOptimizer<Optimizer, LatType>`。Forest 是同一 optimizer 类型的串行种群，每个候选独立拥有完整 Tree、Agent、窗口、optimizer 状态和 RNG。新候选复制父候选的树和 optimizer 状态，但从外层 RNG 取新 seed。子 optimizer 必须支持值复制，使用前清空或重绑定指向旧树的 scratch 指针。
+
+```cpp
+#include "nestopt/reference_optimizer/forest.hpp"
+#include "nestopt/reference_optimizer/local.hpp"
+
+nestopt::LocalOptimizer local;
+local.size = 6;
+local.stop.max_steps = 100;
+local.callbacks.output = [](const auto& progress, const auto& agent, const auto& id) {
+    // id.empty(): standalone; otherwise id.back() gives generation and tree.
+};
+nestopt::ForestOptimizer forest(local);
+forest.options.num_trees = 8;
+forest.options.keep_fraction = 0.5;
+forest.stop = {{}, 60.};
+agent.optimize(window, forest, window.window_cost(), rand);
+const auto& result = forest.result;
+```
+
+Forest 在子调用之间检查自己的停止条件，**不分配子时间片、不改写子停止条件**。一旦开始子调用就完整执行，返回后计入结果；因此时间上限是软上限。最后一代可以不完整，其已完成候选仍参与 best 比较，不再为补齐一代启动更多调用。`result.batches` 计完整子调用，`result.generations` 只计完整代。预算已耗尽时不启动子调用，也不消耗用于候选的随机数。
+
+第一代复制输入树；之后按窗口 root 的累计 cost 稳定排序，保留最好的 `max(1, floor(num_trees * keep_fraction))` 棵，循环复制为下一代。每个候选通过自己的 Agent 运行。Forest 比较初始树与所有返回状态，不改变子算法的接受或 best 策略；原始单温度 SA 仍返回最后链状态，不自动变成其内部最低值。Optimizer 必须保留 root、node pool、frontier、边界及固定子树。最终 best 路径写回原窗口，不替换原节点池；候选异常时不写回半成品。
+
+Forest 有自己的 `callbacks`；候选批次通知使用候选 Agent 和相应标识，开始/最终通知使用原始 Agent 和 forest 本身的标识。Forest 的 save 只对达到当前 best 的已完成候选及开始/最终状态触发，不会用较差候选覆盖 best；最终通知发生在 best 写回以后。可选 `configure(Optimizer&, RNG&, const OptimizerIdentifier&)` 在每个候选开始前配置子算法，不负责计时。
+
+`ForestProgress` 含代数、树编号、父排名、批次数和 cost；`ForestResult` 含初始/最好 cost、`best_batch`（从 1 编号，初始树为 0）及 `stopped`。所有正常返回路径都保留 best。
+
+### Forest 程序
+
+`source/run_forest.cpp` 构造普通的 `LocalOptimizer`，再传给 `ForestOptimizer`。所有候选使用均匀随机选根、随机展开和固定的 `randomness=0.01`，不使用窗口缓存、root 排除或重新激活，也不再按候选切换策略。窗口大小和接受规则直接使用 Local 的实现。
+
+`forest_subtree_size` 设置 Local 的目标窗口大小，`forest_subtree_maxiter` 设置每次子调用的窗口更新次数上限。`time_limit_s` 限制 forest 整体，不改写子调用停止条件。原来的 search/weight/power 列表选项已删除。输出记录更新次数及成功求解窗口数，不再输出缓存相关统计；best 和 time-to-best 对应 forest 收到的候选返回状态。
 
 ### 停止逻辑：直接求解窗口
 

@@ -12,6 +12,28 @@ template <typename Lat = net::Network<double, double>> struct TestTree : nestopt
 	explicit TestTree(const Lat& lat) : nestopt::Tree<Lat>(lat) { agent.work_on(*this); }
 };
 
+// Legacy test scenarios load, repair and then bind; loading itself belongs to Tree.
+template <typename Lat>
+void load_tree(nestopt::Agent<Lat>& agent, const nestopt::CompactTree& compact) {
+	agent.tree().load_tree(compact);
+}
+
+template <typename Lat, typename Source>
+    requires (!std::is_same_v<std::remove_cvref_t<Source>, nestopt::CompactTree>)
+std::unique_ptr<nestopt::Tree<Lat>> load_tree(nestopt::Agent<Lat>& agent, Source& source) {
+	if (agent.has_tree() || agent.state() != nestopt::Agent<Lat>::State::idle)
+		throw std::logic_error("test load-and-bind requires an unbound idle Agent");
+	auto loaded = [&] {
+		if constexpr (std::is_base_of_v<std::istream, std::remove_cvref_t<Source>>)
+			return nestopt::Tree<Lat>::read(source);
+		else
+			return source.duplicate();
+	}();
+	loaded->fix_cost();
+	agent.work_on(*loaded);
+	return loaded;
+}
+
 template <typename Lat>
 nestopt::Agent<Lat>& agent_of(const nestopt::TreeWindow<Lat>& window) {
 	return static_cast<TestTree<Lat>&>(window.owner()).agent;

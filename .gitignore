@@ -35,6 +35,11 @@
 !/tests/**/*.hpp
 !/tests/test_one_level.cmake
 !/tests/test_two_level.cmake
+!/tests/test_simulated_annealing.cmake
+!/tests/test_restarts.cmake
+!/tests/test_forest.cmake
+!/tests/test_greedy_builder.cmake
+!/tests/test_components.cmake
 !/examples/
 !/examples/*.option
 !/tn/

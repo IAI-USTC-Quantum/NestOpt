@@ -1,7 +1,5 @@
 #include "run_common.hpp"
-#include "nestopt/window/expanders/random.hpp"
-#include "nestopt/optimizers/exact.hpp"
-#include "nestopt/window/root_choosers/random.hpp"
+#include "nestopt/reference_optimizer/nested.hpp"
 #include <option/option.hpp>
 
 #include <chrono>
@@ -27,123 +25,65 @@ OPTION::Option read_options(const char* path) {
 	return option;
 }
 
-// This is application policy, not part of the atomic tree/window library.
-struct InnerOptimizer : ct::CountedOptimizer {
-	nestopt::RandomBuilder builder{};
-	ct::RandomRootChooser chooser;
-	ct::RandomExpander expander;
-	ct::ExactOptimizer exact;
-	std::size_t size;
-	int steps;
-
-	explicit InnerOptimizer(const OPTION::Option& option)
-	    : size(option.get<int>("size_0")), steps(option.get<int>("step_0")) {
-		exact.randomness = option.get<double>("randomness");
-		exact.connected = option.get<bool>("exact_connected");
-	}
-
-	bool run(ct::Agent<>& agent, double, std::default_random_engine& rand) {
-		agent.rebuild_window(builder, rand);
-		for (int step = 0; step < steps; ++step) {
-			auto [sub_window, cost] = agent.choose_sub_window(chooser, expander, size, rand);
-			agent.optimize(sub_window, exact, cost, rand);
-		}
-		// Repair once for the whole batch, before returning to the parent's count layer.
-		agent.fix_cost();
-		// Acceptance belongs to the outer optimizer.
-		return true;
-	}
-};
-
-struct OuterOptimizer : ct::CountedOptimizer {
-	ct::RandomRootChooser chooser;
-	ct::RandomExpander expander;
-	InnerOptimizer inner;
-	std::ostream& curve;
-	std::size_t size;
-	int steps;
-	int trial_count;
-	double accept_randomness;
-	double time_limit_s;
-	int steps_run = 0;
-	int accepted_count = 0;
-	int attempts = 0;
-
-	OuterOptimizer(const OPTION::Option& option, std::ostream& output)
-	    : inner(option), curve(output), size(option.get<int>("size_1")), steps(option.get<int>("step_1")),
-	      trial_count(option.get<int>("optimizer_trial")), accept_randomness(option.get<double>("accept_randomness")),
-	      time_limit_s(option.get<double>("time_limit_s")) {}
-
-	bool run(ct::Agent<>& agent, double, std::default_random_engine& rand) {
-		accepted_count = 0;
-		attempts = 0;
-		steps_run = 0;
-		curve << std::setprecision(17)
-		      << "outer_step,trial,accepted,before_cost_log10,proposed_cost_log10,"
-		         "cost_log10,weight_log10,elapsed_s\n";
-		const double initial_cost = ct::cost_domain::to_log(agent.tree_cost());
-		curve << "0,0,0," << initial_cost << ',' << initial_cost << ',' << initial_cost
-		      << ',' << std::log10(agent.tree_memory()) << ",0\n";
-
-		const auto start = std::chrono::steady_clock::now();
-		for (int step = 1; step <= steps; ++step) {
-			auto [window, window_cost] = agent.choose_sub_window(chooser, expander, size, rand);
-			const auto saved = agent.back_up(window);
-			const double before = agent.tree_cost();
-			for (int trial = 1; trial <= trial_count; ++trial) {
-				agent.optimize(window, inner, window_cost, rand);
-				agent.fix_ancestors(window);
-				const double proposed = agent.tree_cost();
-				const bool accepted = accept(before, proposed, rand);
-				++attempts;
-				if (!accepted) {
-					agent.restore(window, saved);
-					agent.fix_ancestors(window);
-				} else {
-					++accepted_count;
-				}
-				const double elapsed = std::chrono::duration<double>(
-				    std::chrono::steady_clock::now() - start).count();
-				curve << step << ',' << trial << ',' << accepted << ','
-				      << ct::cost_domain::to_log(before) << ','
-				      << ct::cost_domain::to_log(proposed) << ','
-				      << ct::cost_domain::to_log(accepted ? proposed : before) << ','
-				      << std::log10(agent.tree_memory())
-				      << ',' << elapsed << '\n' << std::flush;
-				if (accepted)
-					break;
-			}
-			steps_run = step;
-			if (time_limit_s > 0. &&
-			    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= time_limit_s)
-				break;
-		}
-		return accepted_count > 0;
-	}
-
-	bool accept(double before, double proposed, std::default_random_engine& rand) const {
-		if (proposed <= before)
-			return true;
-		const double draw = std::uniform_real_distribution<double>(0., accept_randomness)(rand);
-		return proposed <= ct::cost_domain::random_threshold(before, draw);
-	}
-};
 
 example::Result run(const OPTION::Option& option, std::ostream& curve) {
 	std::default_random_engine rand(option.get<int>("seed"));
 	ct::Agent agent;
 	auto tree = example::initialize_tree(agent, option, rand);
+	agent.work_on(*tree);
 	if (!tree->tree)
 		throw std::invalid_argument("the two-level example requires a nonempty tensor network");
 	auto window = tree->preprocessed_window();
-	OuterOptimizer outer(option, curve);
-	agent.optimize(window, outer, window.window_cost(), rand);
+	ct::prepare_connected_search(agent, window, rand);
+	curve << std::setprecision(17)
+	      << "outer_step,trial,accepted,before_cost_log10,proposed_cost_log10,cost_log10,weight_log10,run,"
+	         "before_acceptance_cost_log10,proposed_acceptance_cost_log10,component,elapsed_s\n";
+	auto summary = example::output_file(option.get<std::string>("output_prefix") + ".restarts.tsv");
+	auto components = example::component_summary(option);
+	example::run_restarts(agent, window, option.get<int>("restarts"), summary, [&](std::size_t run) {
+		const auto start = std::chrono::steady_clock::now();
+		example::run_components(agent, window, option, run, components,
+		    [&](ct::TreeWindow<>& scope, std::size_t component, TIMER::BudgetTimer& timer) {
+			ct::NestedOptimizer outer;
+			outer.size = option.get<int>("size_1");
+			outer.stop = {static_cast<std::size_t>(option.get<int>("step_1")), timer.split({1.}).front().budget()};
+			outer.trial_count = option.get<int>("optimizer_trial");
+			outer.accept_randomness = option.get<double>("accept_randomness");
+			outer.inner.size = option.get<int>("size_0");
+			outer.inner.stop.max_steps = option.get<int>("step_0");
+			outer.inner.exact.randomness = option.get<double>("randomness");
+			outer.inner.exact.connected = option.get<bool>("exact_connected");
+			outer.callbacks.output = [&](const ct::NestedProgress& p, const ct::Agent<>& current, const auto&) {
+				if (p.event == ct::OptimizerEvent::finish)
+					return;
+				curve << p.step << ',' << p.trial << ',' << p.accepted << ','
+				      << ct::cost_domain::to_log(p.before_cost) << ',' << ct::cost_domain::to_log(p.proposed_cost) << ','
+				      << ct::cost_domain::to_log(current.tree_cost()) << ',' << std::log10(current.tree_memory())
+				      << ',' << run << ',' << ct::cost_domain::to_log(p.before_acceptance_cost) << ','
+				      << ct::cost_domain::to_log(p.proposed_acceptance_cost) << ',' << component << ','
+				      << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+				      << '\n' << std::flush;
+			};
+			if (example::use_component_exact(agent, scope)) {
+				const double initial = agent.tree_cost(), before = agent.component_cost();
+				outer.callbacks.output({ct::OptimizerEvent::start, 0, 0, false, initial, initial, before, before}, agent, {});
+				if (scope.leaves->size() > 2 && *outer.stop.max_steps != 0 && !timer.expired()) {
+					outer.accepted_count = example::optimize_component_exact(agent, scope, rand);
+					outer.steps_run = outer.attempts = 1;
+					outer.callbacks.output({ct::OptimizerEvent::update, 1, 1, outer.accepted_count != 0,
+					    initial, agent.tree_cost(), before, agent.component_cost()}, agent, {});
+				}
+			} else {
+				agent.optimize(scope, outer, scope.window_cost(), rand);
+			}
+			std::cerr << "completed: run=" << run << " component=" << component << " outer_windows=" << outer.steps_run << " trials=" << outer.attempts
+			          << " accepted=" << outer.accepted_count << " refused=" << outer.attempts - outer.accepted_count
+			          << " final_cost_log10=" << std::setprecision(17)
+			          << ct::cost_domain::to_log(agent.tree_cost()) << '\n';
+		});
+	});
 	tree->validate();
-	std::cerr << "completed: outer_windows=" << outer.steps_run << " trials=" << outer.attempts
-	          << " accepted=" << outer.accepted_count << " refused=" << outer.attempts - outer.accepted_count
-	          << " final_cost_log10=" << std::setprecision(17)
-	          << ct::cost_domain::to_log(agent.tree_cost()) << '\n';
-	auto compact_tree = agent.compact_tree();
+	auto compact_tree = tree->compact_tree();
 	return {std::move(tree), std::move(compact_tree)};
 }
 

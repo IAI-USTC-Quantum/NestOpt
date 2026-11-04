@@ -47,29 +47,40 @@
 - **Backup (a window's previous state)**: saves the window's contraction relationships and node values for restoration after rejecting an update. It does not save the interiors of the window leaves.
 
 - **Agent (performs tree and window operations)**:
-  - `state()`: idle, build, load, optimize, or slice. Initial build_tree, load_tree, and slice may start only from idle; optimize may start from idle or optimize. duplicate_tree and save_tree only require a bound, built Tree and do not change state. Normal return or an exception restores the previous state.
-  - Bound Tree: set with `work_on(tree)`, or created and bound with `load_tree(is)` while unbound. An Agent operates on one Tree at a time, and a Tree can have only one Agent at a time. An idle Agent may switch to another Tree of the same type.
+  - `state()`: idle, build, optimize, or slice. Initial build_tree and slice may start only from idle; optimize may start from idle or optimize. Loading belongs to Tree and does not bind an Agent. Normal return or an exception restores the previous state.
+  - Bound Tree: `work_on(tree)` selects the full tree for building and optimization. An optional `work_on(tree, component_root)` restricts a caller's search to one complete connected-component subtree. Programs use the whole-tree form with root filtering, not sequential component searches. A Tree can have only one Agent at a time.
   - `has_tree()`: whether the Agent is still bound to a live Tree. Destroying the Tree automatically clears the binding, after which this returns false and the Agent's destructor will not access that Tree. Destroying the Agent first also clears the binding; no particular destruction order is required.
   - Initial construction: `build_tree(preprocessor, builder, rand, build_trials=1)` preprocesses working_lat, then joins the preprocessed leaves. With multiple builds, it retains the lowest-cost tree. Tree stores data and does not itself provide preprocess/build operations.
   - `view()`: a pointer to the window currently being optimized, or nullptr outside the outermost optimize call. Managed by optimize; users do not switch it manually.
+  - `component_root()`: the search boundary, unchanged by nested window switches. With explicit component binding, optimization cannot enter another component or the merges above it. `component_scoped()` distinguishes this binding from the general whole-tree form. Slicing invalidates an explicit component binding; rebind before optimizing again.
   - Window operations: directly implements subwindow selection, building, optimization, backup, restoration, value repair, counting, and available-root maintenance. These operations are not forwarded to TreeWindow. TreeWindow holds window data and read-only queries; each window retains its own available-root list. Ordinary operations use the current view; optimize temporarily enters a subwindow and then returns.
-  - Cost and memory queries: tree_cost() and tree_memory() read the aggregate caches at the tree root; tree_memory() returns the largest tensor's actual element count. window_cost() computes the current view's internal cost on demand. None takes an argument, repairs caches, or changes the view.
+  - Cost and memory queries: tree_cost() and tree_memory() read the full tree's aggregate caches; component_cost() reads the bound component's full cumulative cost, including frozen frontier subtrees. window_cost() sums only the current window's internal contractions. None repairs caches or switches the view.
 
 - **WindowExpansion (an expansion result)**: window leaves, internal nodes, and the cost accumulated during expansion. Cost is returned separately from the window and is not stored in TreeWindow.
 
 - **Preprocessor (a preprocessing strategy)**: determines which tensors may be absorbed in advance. `nestopt::Preprocess<NodeKey>` accepts `PreprocessMode::none`, `bounded`, or `aggressive`, plus an optional `avoids` set. `bounded` applies the two-neighbor $q o \le p$ rule and bounds optimal dense-FLOP degradation by the fixed contraction cost; it does not preserve the unconstrained optimum. `NonPreprocess` is the no-op compatibility strategy.
 
+- **GreedyBuilder (initial or window construction)**: defined in `nestopt/builders/greedy.hpp`. Public fields `costmod=1` and `temperature=0` must be finite, with `costmod>0` and `temperature>=0`. `run(lat, absorb, contract, rand)` joins all input nodes and returns the resulting node value. It uses the [Cotengra size-score convention](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html): `s = S_AB/costmod - costmod*(S_A+S_B)`. `S` is the physical element count, not the stored square-root weight in LINEAR mode. Scores are compared by sign and log magnitude to avoid exponentiating large LOG-domain sizes. At zero temperature it minimizes `s` without consuming RNG draws. At positive temperature it minimizes `sign(s)*ln(abs(s)) - temperature*Gumbel`, taking the signed-log term as 0 for `s=0`. Candidate priorities are cached until an endpoint changes; exact priority ties keep insertion order. Each unordered adjacent pair occurs once, with all its parallel bonds contracted together; dangling legs contribute to tensor sizes. A lazy-invalidating heap updates only pairs touching the new tensor. After all connected pairs are exhausted, remaining component outputs are merged smallest-first without random draws. Parameters are fixed per call; it stores no tree, population, preprocessing policy, or cross-call RNG/cache state. Use `Agent::build_tree(..., build_trials)` for repeated candidates and best-FLOP selection, or `Agent::rebuild_window` for a window. Self-loops and hyperedges are unsupported, as in `TensorNetwork`. This native implementation follows the score definition, not Cotengra's exact candidate ordering or random stream.
+
 - **Chooser (a root-selection strategy)**: determines which root to select. RandomRootChooser samples uniformly from available roots. BalanceRootChooser samples with weight `4*L*R/(L+R)^2 + weight_floor`; more similar left and right sizes give a larger weight.
 
 - **BalanceRootChooser (selects roots by left/right balance)**: defined in `nestopt/window/root_choosers/balance.hpp`. Defaults to `local_counts=true` and `weight_floor=0`, corresponding to the previous local_balance strategy. L and R count visible nodes within `floor(target size/2)` levels below the left and right children, respectively. Each child counts as the first level, and traversal stops at a current window leaf. Target size 100 therefore gives local N50. With `local_counts=false`, corresponding to the previous balance strategy, L and R instead count current-window leaves in the two subtrees. weight_floor must be nonnegative; setting it to 0.1 adds 0.1 to every candidate's weight. Weights are recomputed at each selection; only temporary-container capacity is reused, not weights across tree updates. It does not modify counts, the tree, or candidate order, and does not move the selected root toward its parent. The expander still determines the window shape.
 
-- **Expander (a window-shape strategy)**: determines how to expand a window from its root. RandomExpander randomly splits expandable nodes until reaching the target size or until no further split is possible.
+- **FlopsRootChooser / SizeRootChooser (weighted random roots)**: defined in `nestopt/window/root_choosers/flops.hpp` and `size.hpp`. The score is the node's local contraction FLOPs (`this_cost`) or physical intermediate tensor size (`this_weight` converted from the configured cost domain), not cumulative cost or historical peak size. Probability is proportional to `score^(1 / weight_power)`, with `weight_power=2` by default; it must be finite and positive. Log-score normalization avoids overflow. Each call recomputes weights without changing nodes or candidate order. Use `run(window,rand)` with a prepared window, or `run(roots,rand)` with an application-filtered, nonempty `std::vector<TreeNode*>`; local scores must be up to date. The shared implementation uses the named `RootWeight::{flops,size}` enum.
+
+- **Expander (a window-shape strategy)**: determines how to expand a window from its root. `RandomExpander`, `BFSExpander` and `DFSExpander` are defined in `nestopt/window/expanders/random.hpp`, `bfs.hpp` and `dfs.hpp`. Random expansion splits randomly chosen expandable nodes. BFS visits shallow nodes first, enqueueing the child with fewer current-window leaves first; DFS descends into the child with more current-window leaves first. The deterministic strategies share an implementation selected by `TraversalOrder::{bfs,dfs}` and do not draw random numbers. All three stop at the target size or the root's full effective frontier, treat current-window leaves as opaque, and return complete `WindowExpansion` results. They reuse unshared buffers without overwriting lists held by live windows or copied expanders.
 
 - **Optimizer (a window-solving strategy)**: provides `init(agent)`, `run(agent, cost, rand)`, and `finish(agent, parent)`. run obtains the window from agent.view() and returns bool. The caller passes cost explicitly; Agent does not store it. init and finish establish and restore counting levels. An optimizer may select and optimize subwindows or solve the current window directly. ExactOptimizer supports randomness and a connected-contraction requirement; its init and finish do nothing.
 
 - **OrderedOptimizer (optimal parenthesization for a fixed order)**: defined in `nestopt/optimizers/ordered.hpp`. Defaults to `connected=true`, allowing a contraction only when its two inputs share an edge. Each call randomly chooses the left/right traversal order at nodes of the current tree, then uses interval DP to find the optimal contraction tree for the resulting leaf order. It does not arbitrarily shuffle leaves and does not guarantee the global optimum over all orders. It retains reusable temporary containers, not another tree; time complexity is O(n^3) and space complexity O(n^2). init and finish are empty and do not switch counting levels. Each call solves one order; the enclosing optimizer organizes repeated iterations.
 
 - **CountedOptimizer (the counting base class for regular optimizers)**: user-defined regular optimizers inherit from it and implement run. Its init asks Agent to establish the current window's counts; finish asks Agent to restore the parent's counting level, if a parent exists, without repairing cost or memory. It has no virtual functions and stores no separate count table. ExactOptimizer and OrderedOptimizer do not inherit from it.
+
+- **Rotation3Optimizer (one fixed-temperature batch)**: defined in `nestopt/optimizers/rotation3.hpp`; inherits CountedOptimizer. Public settings are `temperature`, `stop`, and `connected`. It directly calls the three-subtree rotation kernel. The complete `AnnealingOptimizer` in `nestopt/reference_optimizer/annealing.hpp` owns cooling and best-tree restoration.
+
+- **Reference optimizers**: `nestopt/reference_optimizer/` provides `LocalOptimizer`, `NestedOptimizer`, `AnnealingOptimizer`, and `ForestOptimizer<Optimizer>`. Each owns stopping settings, output/save callbacks and its invocation identifier, and runs through `Agent::optimize`. Programs parse options, assemble algorithms and supply file callbacks.
+
+The Greedy score subtraction treats `abs(ln(added) - ln(removed)) <= 1e-12` as zero. This small relative cancellation tolerance prevents floating-point residue at a true zero from being amplified by the signed logarithm. Other priorities use their computed floating-point ordering; equal mathematical scores need not be bitwise identical across cost domains or compilers.
 
 ## Data Contracts
 
@@ -103,11 +114,11 @@
   - Does not maintain: does not yet create a complete contraction tree or establish window-level leaf_num counts or available roots.
   - Contract: input must contain at least one tensor and is not modified. Dimensions are converted according to type into the internal numerical domain; tensor_id and flat edge IDs retain the input array indices. Each edge has one endpoint on a tensor (an open index), or two endpoints on two distinct tensors (an internal edge to contract). Hyperedges connecting three or more tensors are unsupported. Self-loops with both ends on the same tensor must be traced out before input.
 
-- **`Agent agent; agent.work_on(tree)`**
-  - Purpose: select the Tree for subsequent operations.
-  - Maintains: records the Tree and checks that no other Agent is using it. Switching to another Tree while idle clears the previous binding; rebinding the current Tree does nothing extra. Destruction of either Tree or Agent clears the binding.
+- **`agent.work_on(tree, component_root)` / `agent.work_on(tree)`**
+  - Purpose: bind the whole Tree for building/search, or optionally restrict optimization to one component.
+  - Maintains: records the Tree and search boundary, checks exclusive Agent ownership, and validates an explicit component root against `tree.component_roots()`. Rebinding the same Tree can select a different component. Destruction of either object clears the binding.
   - Does not maintain: does not build a tree, modify working_lat, leaves, counts, or values, or set the view.
-  - Contract: bind before operating on an existing Tree. Loading a complete tree file does not require this step. After Tree destruction, has_tree is false and accessing tree or performing a tree-dependent operation throws rather than dereferencing the old pointer. work_on requires idle. TensorNetwork is the default input type; the retained legacy net::Network input uses `Agent<LegacyLat>`.
+  - Contract: work_on requires idle. The explicit component form requires a built Tree and a complete component subtree; it rejects mixed-component starting orders without modifying them. Tree loading and binding are separate operations. TensorNetwork is the default input type; legacy net::Network input uses `Agent<LegacyLat>`.
 
 - **`agent.build_tree(preprocessor, builder, rand, build_trials=1)`**
   - Purpose: preprocess, then construct the first complete contraction tree.
@@ -119,13 +130,13 @@
   - Purpose: select an edge and fix its index to one value, minimizing total work when repeating the contraction over all values of that index.
   - Maintains: temporarily sets state=slice. Among remaining edges with dimension greater than 1, selects the minimum of `original bond dimension * whole-tree cost after slicing`. Removes that edge from every node's flat_inds and from working_lat, sets its flat_edges slot to the weight identity, updates affected this_weight and this_cost values, and recomputes contraction_cost and hist_max_weight for the entire tree from the bottom up. Records and returns Slice{edge, log_dimension}, then returns to idle.
   - Does not maintain: does not change tree connections, node addresses, global leaves, children_num, or leaf_num. Does not optimize a new contraction order, restore old Backups, or rewrite them.
-  - Contract: Agent must be bound and idle and Tree built. this_cost, this_weight, and indices must be correct; aggregate caches may be stale. As with the previous slice implementation, candidates include internal edges, open indices, and edges inside preprocessed subtrees. If no edge can be sliced, it throws without modifying the tree. Existing windows may still be optimized afterward, but their cost must be obtained again and pre-slicing Backups must not be used.
+  - Contract: Agent must be bound and idle and Tree built. this_cost, this_weight, and indices must be correct; aggregate caches may be stale. Candidates include internal edges, open indices, and edges inside preprocessed subtrees. If no edge can be sliced, it throws without modifying the tree. After slicing, obtain fresh costs and component roots, rebind an explicitly scoped Agent, and discard pre-slicing backups. A split component may require an explicitly rebuilt component-wise tree before further scoped optimization.
 
-- **`agent.compact_tree()`**
+- **`tree.compact_tree()` / `agent.compact_tree()`**
   - Purpose: obtain the complete current contraction-tree structure as an independent CompactTree.
   - Maintains: exports all contraction relationships using original tensor IDs, and copies all sliced bond IDs and the log10 of their original dimensions. Returns the whole tree even while Agent is optimizing a subwindow.
   - Does not maintain: does not modify the tree, Agent state, or windows; does not read or repair cost, memory, or counts. Later tree changes do not modify the returned list.
-  - Contract: Agent must be bound and Tree built. After slicing, returns the structure shared by all slices, with slicing records in the returned object's slices.
+  - Contract: Tree must be built; the Agent convenience method additionally requires a binding. After slicing, returns the structure shared by all slices, with slicing records in the returned object's slices.
 
 - **`auto saved = agent.duplicate_tree()`**
   - Purpose: obtain an independent copy of the entire Tree for later restoration or separate optimization.
@@ -145,17 +156,27 @@
   - Does not maintain: does not modify an existing Tree, bind an Agent, or repair aggregate cost or memory stored in the file.
   - Contract: include `tree/io.hpp`. Invalid, truncated, or empty-tree files cause errors. Version 1 is also supported: original leaves are recovered from the whole tree while preserving the file's preprocessing groups.
 
-- **`tree = agent.load_tree(*saved)` / `tree = agent.load_tree(is)`**
-  - Purpose: create and bind a new Tree from another Tree or an input stream.
-  - Maintains: temporarily sets state=load. Loading from a Tree first duplicates it without consuming or modifying the source; loading from a stream reads directly without an extra copy. Preserves original leaves, preprocessed working_lat, flat_edges, and slicing records. Recomputes contraction_cost and hist_max_weight for the entire tree, including subtrees below preprocessed leaves. Returns an owning unique_ptr with built=true, binds Agent to it, and returns to idle.
-  - Does not maintain: does not modify any existing Tree; does not recompute this_cost, this_weight, indices, or counts; does not restore RNG or optimizer state.
-  - Contract: Agent must be idle and unbound; a source Tree must be built. Input this_cost and this_weight must be correct, but aggregate caches may be stale. Repair does not depend on leaf_num. Destruction of the returned Tree automatically clears the Agent binding. A failed read leaves Agent unbound.
+- **`tree.fix_cost()`**
+  - Purpose: repair cumulative cost and peak-size caches after reading or copying a Tree.
+  - Maintains: recomputes contraction_cost and hist_max_weight throughout the full tree, including frozen preprocessing subtrees, without relying on scratch leaf_num counts.
+  - Does not maintain: does not recompute this_cost, this_weight, indices, or counts, bind an Agent, or restore optimizer/RNG state.
+  - Contract: Tree must be built and local values correct. Include `tree/io.hpp`. Replace the former Agent load operation with `Tree<>::read(input)` or `source.duplicate()`, then `tree->fix_cost()` and explicit `agent.work_on(*tree, root)`.
 
-- **`agent.load_tree(compact_tree)`**
-  - Purpose: build the current Tree from a supplied contraction order.
-  - Maintains: joins original tensor nodes, restores slicing using input bond IDs, and computes indices, this_weight, this_cost, contraction_cost, hist_max_weight, and leaf counts. On success, built=true; the Tree object and Agent binding remain the same.
+- **`tree.load_tree(compact_tree)`**
+  - Purpose: build an unbuilt Tree from a supplied contraction order, independently of Agent.
+  - Maintains: joins original tensor nodes, restores slicing using input bond IDs, and computes indices, this_weight, this_cost, contraction_cost, hist_max_weight, and leaf counts. On success, built=true.
   - Does not maintain: does not run preprocessing or a random builder, restore prior preprocessing groups, RNG or optimizer state, or build a window's available-root list.
-  - Contract: Agent must be bound and idle. Tree must have been constructed from the original TN and remain unbuilt. Input pairs use original tensor IDs, with the result retaining the left ID. Global leaves remain the original tensors. An omitted slice section means no sliced bonds.
+  - Contract: include `tree/io.hpp`. Tree must have been constructed from the original TN and remain unbuilt. Input pairs use original tensor IDs, with the result retaining the left ID. Global leaves remain the original tensors. An omitted slice section means no sliced bonds.
+
+- **`tree.component_roots()` / `tree.component_window(root)` / `tree.component_windows()`**
+  - Purpose: identify connected components of the working TN and obtain their optimization windows.
+  - Maintains: computes connectivity using two-ended working-network edges, treating preprocessing subtrees as opaque tensors. Dangling indices do not connect components. Each window retains the working frontier's original order. Component roots must occur as complete subtrees below the explicit cross-component merges.
+  - Does not maintain: does not rearrange imported trees, change top-level merges, repair cost caches, or bind an Agent.
+  - Contract: Tree must be built. A starting order that interleaves incomplete components is rejected. Requery after slicing or other connectivity changes; returned pointers/windows must not outlive their nodes.
+
+- **`tree.is_component_separated()`**
+  - Returns whether every connected component is a complete subtree containing only connected contractions, with cross-component outer products confined to the top. A connected component containing an outer product that is later reconnected does not satisfy this property.
+  - Includes frozen preprocessing descendants. Dangling indices do not connect components. Returns false for an unbuilt tree or an incompatible structure; does not modify topology, caches or the Agent binding. This structural property does not prescribe the order of the top merges.
 
 - **`tree.global_window()`**
   - Purpose: obtain a window covering all original tensors, with the complete tree's top node as root and Tree.leaves as window leaves.
@@ -181,11 +202,29 @@
   - Does not maintain: does not repair node values, establish this level's leaf_num counts or available roots, or change Agent's view.
   - Contract: Tree must be built, and leaves must be nonempty and satisfy the window-scope constraints. Construction does not compute cost.
 
-- **`agent.optimize(global, optimizer, cost, rand)`**
-  - Purpose: start the complete optimization process by passing the global window to an optimizer.
+- **`agent.optimize(window, optimizer, cost, rand)`**
+  - Purpose: start an optimizer on a whole-tree or local window within the current binding.
   - Maintains: sets the current view, clears the old candidate list, and calls optimizer.init(agent), optimizer.run(agent, cost, rand), and optimizer.finish(agent, nullptr) in order. Returns run's bool; view returns to nullptr when the outermost call finishes. The optimizer maintains counts. Cost is passed unchanged, not stored or recomputed.
   - Does not maintain: does not perform additional aggregate-value repair or automatically accept or restore the tree.
-  - Contract: Tree must be built, and Agent must be idle or optimizing. global must belong to the same Tree and have a valid scope. During the operation state=optimize; normal return or an exception restores the previous state. The optimizer operates on the current view. Nested and leaf-level optimization use the same interface without extra entry or exit calls.
+  - Contract: Tree must be built, and Agent must be idle or optimizing. The window must belong to the same Tree and lie within the bound component and current parent window. These root-boundary checks also run in release builds. During the operation state=optimize; normal return or an exception restores the previous state. Nested and leaf-level optimization use the same interface.
+
+- **`agent.component_cost()`**
+  - Reads an explicitly bound component root's cumulative contraction_cost, including fixed frontier-subtree costs. For whole-tree binding it reads the whole-tree cost. It does not repair caches. After a local update or restore, repair ancestors before querying the full-tree cost.
+
+- **`agent.set_connected_nodes_only(value)` / `agent.connected_nodes_only()`**
+  - Defaults to true and may be set only while idle. True filters selected local roots by connectivity of all original tensors below them; false admits all otherwise eligible roots. With false, Exact, Ordered and SA require their `connected` flag to be false, checked by `agent.validate_connected(connected)`.
+  - The enclosing optimization window may be disconnected: this is a selection policy, not a blanket prohibition on `optimize` calls. `choose_sub_window` applies it automatically. Custom samplers use `agent.window_root_allowed(root)`; a rotation checks `upper`.
+  - `agent.is_connected(root)` returns actual induced-subnetwork connectivity, including cases where an outer-product child is reconnected by another tensor. Connectivity is cached and invalidated by rebinding, slicing, window rebuilding, optimization, restoration and node refresh. Direct rotation callers invalidate the changed lower node via `agent.invalidate_connectivity(lower)` and clear candidate roots.
+  - Enabling it on a built bound Tree checks `is_component_separated()`. The same check runs before an outermost `optimize` call, forest search and program search. `agent.validate_connected_tree()` performs this check explicitly; with the switch off it is a no-op. Invalid structures throw `std::invalid_argument` before the optimizer runs. Nested calls do not rescan the whole tree.
+  - No step/time allocation or component traversal is associated with this switch. Forest candidates inherit it. Binding and loading do not normalize input trees; interleaved input is searchable with the switch off. Optimizers must preserve the required structure when the switch is on; default `connected=true` prevents internal outer products.
+
+- **`prepare_connected_search(agent, window, rand)`**
+  - Include `nestopt/component_search.hpp`. Before search, checks component separation and rebuilds only the cross-component top, repeatedly joining the two smallest outputs by element count. It consumes no RNG and does not enter component interiors.
+  - Requires an idle, whole-tree-bound Agent and a whole-tree window exposing all cross-component merges. Reuses the original internal-node pool and global root, repairs top-level costs and peak sizes, and refreshes the supplied window's nodes and candidate cache. Component values and internal links are preserved. Returns whether top-level child links changed; with filtering off, returns false without doing anything.
+  - All four programs call it once before saving the initial restart snapshot or logging the initial cost, including zero-update runs. Component searches then leave the top fixed. Smallest-first is not a claim of global FLOP optimality.
+
+- **`agent.acceptance_root(root)`**
+  - With filtering enabled, returns the highest connected ancestor of the selected root within the current view. For component-wise trees under a whole-tree view, this is the selected component root. With filtering disabled, returns the current view root. NLO and SA use its cumulative cost for acceptance; their logs and best-result selection use the full-tree cost. All relevant aggregate caches must be current.
 
 - **`agent.tree_cost()`**
   - Purpose: read the entire tree's aggregate contraction cost.
@@ -219,7 +258,7 @@ These operations can be composed inside a user-defined `optimizer.run(agent, cos
   - Purpose: choose a subwindow of the current window by selecting its root with the chooser and expanding it with the expander.
   - Maintains: builds available roots from existing leaf_num values when necessary. Produces the subwindow's root, leaves, and internal_nodes and returns `std::pair<TreeWindow, double>` containing the window and its internal cost accumulated during expansion, without an extra traversal.
   - Does not maintain: does not initialize or repair leaf_num or repair indices, cost, or weight. leaf_num still refers to the parent window's counting level.
-  - Contract: size must be at least 2. A candidate root must cover at least `max(floor(0.8*size),3)` parent-level leaves, or at least 2 when size=2. No candidates is an error. The actual subwindow leaf count is the smaller of the target size and the root's parent-level leaf count. A chooser implements `run(window,rand)` and returns a node from window.available_nodes(); an expander implements `run(window,root,size,rand)` and returns a complete WindowExpansion. The strategies can be combined independently.
+  - Contract: size must be at least 2. A candidate root normally covers at least `max(floor(0.8*size),3)` parent-level leaves, or at least 2 when size=2, and must pass `window_root_allowed`. In a disconnected enclosing window with filtering enabled, the size threshold is capped at the largest connected root's leaf count (still at least 3 for targets above 2). This allows a large requested window to optimize smaller components. No candidates is an error; the programs check for this and stop cleanly. The actual subwindow leaf count is the smaller of the target size and the root's parent-level leaf count. A chooser implements `run(window,rand)` and returns a node from window.available_nodes(); an expander implements `run(window,root,size,rand)` and returns a complete WindowExpansion.
 
 - **`agent.back_up(sub_window)`**
   - Purpose: save a subwindow for restoration after rejecting an update.
@@ -262,6 +301,79 @@ These operations can be composed inside a user-defined `optimizer.run(agent, cos
   - Maintains: updates the current view's leaves and internal_nodes, clears old candidate lists, and establishes leaf_num for the new frontier.
   - Does not maintain: does not repair node values, recompute cost, or synchronize Tree.leaves or other windows' lists.
   - Contract: new_leaves must be a valid frontier. This changes the window's scope, not the tree topology, and does not execute a coarsening algorithm. Old cost does not represent the new scope's internal cost. Before nested optimize returns, retain the frontier of the window originally passed in. To optimize a different frontier independently, create another window and pass it to a subsequent outermost optimize call.
+
+### Simulated Annealing
+
+`Rotation3Optimizer` runs NNI attempts at its single `temperature`, checking its own `stop.max_steps` and `stop.time_limit_s`. It samples uniformly from all internal nodes other than the window root, equivalently all internal parent-child edges, then uniformly selects one child to exchange with the sibling. The same edge and side reverse the move. The local rotation root `upper` must pass `agent.window_root_allowed`. With `connected=true`, both old and new local contractions must share indices, so the same restriction applies in either direction. Invalid attempts are rejected without resampling. Fixed top-level outer products are allowed in a component-separated starting tree; internal outer products violate the structure required by `connected_nodes_only=true`.
+
+The acceptance energy is $E=\log_{10}F$, where $F$ is the cumulative cost at `agent.acceptance_root(upper)`, including fixed frontier-subtree costs. This excludes unrelated components when filtering is enabled; all-node mode uses the active window's full cost. Metropolis accepts improvements and ties, and accepts an increase with probability $\exp[-(E'-E)/T]$. Temperature zero accepts only non-increasing proposals. LINEAR and LOG builds use this same definition. The protocol's `cost` argument is unused; SA repairs the active window's aggregates on entry. Frontier-subtree caches must already be correct. Observer costs and `final_cost` still describe the full active window, as does the annealing schedule's best-tree selection.
+
+The kernel in `nestopt/kernels/three_subtree_rotation.hpp` is a set of inline functions, not an Optimizer. `propose_three_subtree_rotation` fills a reusable `ThreeSubtreeRotation` scratch object without modifying the tree. `rotation_cost` evaluates the affected ancestor path up to a supplied root, and `apply_three_subtree_rotation` commits a valid proposal, repairs cost/max-size caches along that path, and consumes the proposal. No subwindow construction, whole-window traversal, or backup is performed per proposal. The selected lower node must be internal and have an internal parent within the window; the tree must not change between proposal and commit. Root/frontier addresses, boundary indices, and the internal-node pool remain fixed. Direct kernel callers maintain candidate-root lists themselves.
+
+The SA optimizer clears its candidate-root list after accepted changes, maintains aggregate caches, repairs ancestors before callbacks and on return, and restores the enclosing count layer. `stats` counts attempts, valid proposals, acceptances and uphill acceptances. Its own `stop` supports step and time limits without an external stop callback. Independent `callbacks.output` and `callbacks.save` receive progress, the actual Agent and an optional forest identifier; their intervals are configured separately. `Rotation3Update::event` distinguishes start, update and finish. Callbacks must not mutate the tree. `run` returns whether any proposal was accepted and leaves the final Markov-chain state for the next temperature. Cooling and whole-schedule best restoration belong to `AnnealingOptimizer`.
+
+```cpp
+#include "nestopt/reference_optimizer/annealing.hpp"
+
+nestopt::AnnealingOptimizer annealing;
+annealing.schedule.mode = nestopt::AnnealingMode::fixed_temperature_count;
+annealing.schedule.temperature_steps = 100;
+annealing.stop.time_limit_s = 60.;
+agent.optimize(window, annealing, window.window_cost(), rand);
+const auto& result = annealing.result;
+```
+
+`AnnealingOptimizer` owns two modes, both requiring a finite `stop.time_limit_s`. `fixed_temperature_count` shares time equally between `schedule.temperature_steps` geometrically spaced temperatures; each Rotation3Optimizer stops on its own time limit, without a step cap. `fixed_steps_per_temperature` runs at most `schedule.updates_per_temperature` attempts per temperature and multiplies temperature by `schedule.cooling_factor` until its total time expires, possibly truncating the last batch. The latter mode ignores `temperature_steps` and `final_temperature`, does not reheat, and continues at zero temperature after underflow until time expires. Optional `stop.max_steps` caps total attempts across temperatures.
+
+Each temperature continues from the previous final state. The complete optimizer records every strict improvement, restores best at the end and repairs costs before the final save callback. It and Rotation3Optimizer each own callbacks, intervals and an identifier. `AnnealingProgress::event` marks the complete run's start/update/finish; `temperature_finished` marks a temperature batch's end, and progress includes total attempts and best cost. Forest treats a complete annealing call as atomic and does not modify its stopping settings. CLI configuration and output adaptation live directly in `source/run_simulated_annealing.cpp`, with no extra root-level wrapper header.
+
+Complete-search restarts are application policy, implemented by the shared `example::run_restarts` function in `source/run_common.hpp`, not by `AnnealingSchedule` or an Optimizer. The same wrapper is used by LO, NLO, SA and Forest. It restores the original tree before each additional search and finally restores the lowest-cost returned result. The search callback owns its optimizer and random stream, and must leave cost caches current and preserve the window's root, node pool and frontier. Program option `restarts` counts additional searches (default 0); step and time limits apply per search. Per-run costs, the selected best run and cumulative elapsed time are written to `.restarts.tsv`.
+
+### Reference Optimizers
+
+`nestopt/reference_optimizer/local.hpp` provides `LocalOptimizer<LatType, Chooser, Expander>`, which repeatedly selects windows and calls ExactOptimizer. Defaults are `RandomRootChooser` and `RandomExpander`. Pass alternatives at construction, for example `LocalOptimizer local(FlopsRootChooser{}, BFSExpander{});`; strategy types are deduced and stored as the `chooser` and `expander` members. `nested.hpp` provides `NestedOptimizer<InnerOptimizer, Builder, LatType>`: select a larger window, construct a candidate using the builder and inner optimizer, then accept using the original randomized threshold or restore the previous state. The one-exact-solve policy for connected components of at most 16 leaves remains in the programs.
+
+Each optimizer **owns** a `StopCondition stop`. Both `max_steps` and `time_limit_s` are optional; either configured limit can end the run. Zero means no updates; `std::nullopt` means no limit. Counts and timers start afresh per invocation rather than being inherited by candidates. Steps count local windows in Local, outer windows in Nested, and completed child calls in Forest. NLO's inner optimizer has its own stopping settings; the outer deadline is checked between candidate trials and does not interrupt an in-flight inner call.
+
+Independent optional `callbacks.output` and `callbacks.save` use `void(const Progress&, const Agent<LatType>&, const OptimizerIdentifier&)`. Their `output_interval_s` and `save_interval_s` default to zero (every progress notification); start and finish force notification. `OptimizerEvent::{start,update,finish}` identifies the phase. Aggregate caches are repaired before callbacks. Save using the supplied Agent's `save_tree`, not a captured original tree, and do not mutate the tree or retain borrowed references past candidate destruction. Disabling callbacks does not disable rollback, algorithmic best retention or final cost repair.
+
+`OptimizerIdentifier` is a path of `ForestPosition{generation, tree}`. Standalone calls default to an empty path. Forest assigns zero-based generation/tree indices, and nested forests append another entry. This identifies invocations within a forest run, not across restarts or processes; application callbacks can add a run/component prefix or directory. Identifiers do not affect sampling, acceptance or ranking.
+
+### Generic Serial Forest
+
+`nestopt/reference_optimizer/forest.hpp` provides the complete `ForestOptimizer<Optimizer, LatType>`. A serial forest uses one copyable optimizer type. Every candidate owns its Tree, Agent, window, optimizer state and RNG. Candidates copy their parent's tree and optimizer state but receive fresh seeds from the outer RNG. Mutable state must be copied by value; scratch pointers into old trees must be reset or rebound before use.
+
+```cpp
+#include "nestopt/reference_optimizer/forest.hpp"
+#include "nestopt/reference_optimizer/local.hpp"
+
+nestopt::LocalOptimizer local;
+local.size = 6;
+local.stop.max_steps = 100;
+local.callbacks.output = [](const auto& progress, const auto& agent, const auto& id) {
+    // id.empty(): standalone; otherwise id.back() gives generation and tree.
+};
+nestopt::ForestOptimizer forest(local);
+forest.options.num_trees = 8;
+forest.options.keep_fraction = 0.5;
+forest.stop = {{}, 60.};
+agent.optimize(window, forest, window.window_cost(), rand);
+const auto& result = forest.result;
+```
+
+Forest checks its own stop condition between child calls. It **does not divide time or modify the child's stop condition**. An in-flight child finishes normally and its result is retained; the time limit is therefore soft. A partial final generation contributes completed children to best selection without starting more children just to finish the generation. `result.batches` counts child calls, while `result.generations` counts full generations only. An exhausted limit starts no children and consumes no candidate seeds.
+
+The first generation copies the input tree. Later generations stably rank returned window-root costs, retain `max(1, floor(num_trees * keep_fraction))` parents and cycle through their copies. Every candidate runs through its own Agent. Forest compares the input and all returned states without changing within-batch acceptance or best-state policy: raw fixed-temperature SA still returns its final chain state rather than its internal minimum. Children must preserve the root, node pool, frontier, boundary and opaque subtrees. The best path is written back into the original window's node pool. Candidate failures propagate without exporting a partial result.
+
+Forest has its own callbacks. Batch events supply the actual candidate Agent and identifier; start/final events supply the input Agent and forest's own identifier. Its save callback runs only for returned candidates matching the current best, plus start/final events; worse candidates never overwrite best checkpoints. The final callback runs after best writeback. An optional `configure(Optimizer&, RNG&, const OptimizerIdentifier&)` configures each child before it starts and does not manage time.
+
+`ForestProgress` reports generation/tree/parent rank, batch count and costs. `ForestResult` includes initial/best costs, `best_batch` (1-based, zero for the input) and `stopped`. Every normal exit preserves best.
+
+### Forest Program
+
+`source/run_forest.cpp` constructs an ordinary `LocalOptimizer` and passes it to `ForestOptimizer`. Every candidate uses uniform random roots, random expansion and fixed `randomness=0.01`. There is no window cache, root exclusion or reactivation, and no per-candidate strategy switching. Window-size eligibility and acceptance follow Local directly.
+
+`forest_subtree_size` sets Local's target window size and `forest_subtree_maxiter` sets the window-update limit for each child call. `time_limit_s` limits the forest without changing child stopping conditions. The former search/weight/power lists have been removed. Output reports steps and solved windows rather than cache statistics; best and time-to-best refer to returned candidate states.
 
 ### Leaf-Level Optimization: Solve the Window Directly
 

@@ -10,6 +10,17 @@
 
 namespace nestopt {
 
+inline bool share_index(const NodeValue& a, const NodeValue& b) {
+	auto i = a.flat_inds.begin(), j = b.flat_inds.begin();
+	while (i != a.flat_inds.end() && j != b.flat_inds.end()) {
+		if (*i == *j)
+			return true;
+		if (*i < *j) ++i;
+		else ++j;
+	}
+	return false;
+}
+
 // Symmetric difference of sorted indices; result must not alias either input.
 inline void fake_contract(const std::vector<int>& left, const std::vector<int>& right,
                           std::vector<int>& result) {
@@ -52,13 +63,17 @@ inline void fix_node_cost(TreeNode* node) {
 	fix_node_cost(node->val, node->left_child->val, node->right_child->val);
 }
 
-// Compute values without touching tree links.
-inline NodeValue contract_value(const NodeValue& left, const NodeValue& right,
-                               const FlatEdges& flat_edges) {
-	NodeValue value;
+// Compute values without touching links; value must not alias either input.
+// Reuse its index buffer when evaluating repeated local proposals.
+inline void contract_value(NodeValue& value, const NodeValue& left, const NodeValue& right,
+                           const FlatEdges& flat_edges) {
+	value.tensor_id = -1;
+	value.exact_free = false;
 	value.children_num = left.children_num + right.children_num;
 	value.leaf_num = left.leaf_num + right.leaf_num;
+	value.this_weight = cost_domain::weight_identity();
 	value.this_cost = cost_domain::weight_identity();
+	value.flat_inds.clear();
 	value.flat_inds.reserve(left.flat_inds.size() + right.flat_inds.size());
 	auto a = left.flat_inds.begin();
 	auto b = right.flat_inds.begin();
@@ -84,6 +99,12 @@ inline NodeValue contract_value(const NodeValue& left, const NodeValue& right,
 		}
 	}
 	fix_node_cost(value, left, right);
+}
+
+inline NodeValue contract_value(const NodeValue& left, const NodeValue& right,
+                               const FlatEdges& flat_edges) {
+	NodeValue value;
+	contract_value(value, left, right, flat_edges);
 	return value;
 }
 

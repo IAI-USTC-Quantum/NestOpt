@@ -23,6 +23,7 @@ size_0               i 6
 step_0               i 25000
 randomness           d 0.01
 exact_connected      l 1
+connected_nodes_only l 1
 
 # Outer optimization and acceptance. For load/resume, step_1 counts additional steps.
 size_1               i 100

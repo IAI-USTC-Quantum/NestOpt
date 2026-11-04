@@ -2,6 +2,7 @@
 #define NESTOPT_TREE_HPP
 
 #include "nestopt/tree/node.hpp"
+#include "nestopt/tree/contract.hpp"
 #include "nestopt/network/tensor_network.hpp"
 #include <net/network.hpp>
 
@@ -145,6 +146,7 @@ template <typename LatType = TensorNetwork> class Tree {
 	Tree() = default;
 	// Points to the bound Agent's tree pointer, so either object can detach first.
 	Tree** agent_tree_ = nullptr;
+	TreeNode** agent_component_ = nullptr;
 	template <typename T> static T read_value(std::istream& input);
 	static int read_count(std::istream& input);
 
@@ -314,6 +316,9 @@ template <typename LatType = TensorNetwork> class Tree {
 	void write(std::ostream& output) const requires std::is_same_v<LatType, TensorNetwork>;
 	static std::unique_ptr<Tree> read(std::istream& input)
 	    requires std::is_same_v<LatType, TensorNetwork>;
+	void load_tree(const CompactTree& compact_tree);
+	CompactTree compact_tree() const;
+	void fix_cost();
 
 	Tree(const Tree&) = delete;
 	Tree& operator=(const Tree&) = delete;
@@ -325,6 +330,88 @@ template <typename LatType = TensorNetwork> class Tree {
 		if (agent_tree_)
 			*agent_tree_ = nullptr;
 		clear();
+	}
+
+	// Components of the working TN, with each represented by one complete subtree.
+	// A mixed imported order is rejected, never silently rearranged.
+	std::vector<TreeNode*> component_roots() const {
+		const auto groups = component_frontiers();
+		std::unordered_map<TreeNode*, std::size_t> labels;
+		for (std::size_t i = 0; i < groups.size(); ++i)
+			for (auto* leaf : groups[i])
+				labels.emplace(leaf, i);
+		struct Part { std::size_t component, count; };
+		std::unordered_map<TreeNode*, Part> parts;
+		std::vector<TreeNode*> roots(groups.size(), nullptr);
+		std::vector<std::pair<TreeNode*, bool>> pending{{tree, false}};
+		while (!pending.empty()) {
+			const auto [node, expanded] = pending.back();
+			pending.pop_back();
+			Part part{groups.size(), 0};
+			if (const auto found = labels.find(node); found != labels.end()) {
+				part = {found->second, 1};
+			} else if (!expanded) {
+				if (!node || node->is_leaf())
+					throw std::invalid_argument("working frontier does not cover the contraction tree");
+				pending.emplace_back(node, true);
+				pending.emplace_back(node->right_child, false);
+				pending.emplace_back(node->left_child, false);
+				continue;
+			} else {
+				const auto left = parts.at(node->left_child), right = parts.at(node->right_child);
+				if (left.component == right.component && left.component != groups.size())
+					part = {left.component, left.count + right.count};
+			}
+			parts.emplace(node, part);
+			if (part.component != groups.size() && part.count == groups[part.component].size())
+				roots[part.component] = node;
+		}
+		if (std::find(roots.begin(), roots.end(), nullptr) != roots.end())
+			throw std::invalid_argument("contraction tree interleaves connected components; provide a component-wise starting tree");
+		return roots;
+	}
+
+	// Every component is a complete connected-contraction subtree; only the
+	// remaining top-level merges may be outer products. Includes frozen subtrees.
+	bool is_component_separated() const {
+		if (!built || !tree)
+			return false;
+		std::vector<TreeNode*> pending;
+		try {
+			pending = component_roots();
+		} catch (const std::invalid_argument&) {
+			return false;
+		}
+		while (!pending.empty()) {
+			auto* node = pending.back();
+			pending.pop_back();
+			if (node->is_leaf())
+				continue;
+			if (!share_index(node->left_child->val, node->right_child->val))
+				return false;
+			pending.push_back(node->left_child);
+			pending.push_back(node->right_child);
+		}
+		return true;
+	}
+
+	TreeWindow<LatType> component_window(TreeNode* root) {
+		const auto roots = component_roots();
+		const auto found = std::find(roots.begin(), roots.end(), root);
+		if (found == roots.end())
+			throw std::invalid_argument("requested node is not a connected-component root");
+		auto groups = component_frontiers();
+		return TreeWindow<LatType>(*this, root, std::move(groups[found - roots.begin()]));
+	}
+
+	std::vector<TreeWindow<LatType>> component_windows() {
+		const auto roots = component_roots();
+		auto groups = component_frontiers();
+		std::vector<TreeWindow<LatType>> windows;
+		windows.reserve(roots.size());
+		for (std::size_t i = 0; i < roots.size(); ++i)
+			windows.emplace_back(*this, roots[i], std::move(groups[i]));
+		return windows;
 	}
 
 	TreeWindow<LatType> global_window() {
@@ -375,6 +462,8 @@ template <typename LatType = TensorNetwork> class Tree {
 
 	// All windows become invalid.
 	void clear() noexcept {
+		if (agent_component_)
+			*agent_component_ = nullptr;
 		if (tree)
 			tree::delete_subtree(tree);
 		else
@@ -389,6 +478,54 @@ template <typename LatType = TensorNetwork> class Tree {
 		flat_edges.edge_tag.clear();
 		slices.clear();
 		working_edge_ids_.clear();
+	}
+
+  private:
+	std::vector<std::vector<TreeNode*>> component_frontiers() const {
+		if (!built || !tree)
+			throw std::logic_error("components require a nonempty built Tree");
+		std::unordered_map<TreeNode*, const typename WorkingLatType::NodeType*> nodes;
+		for (const auto& [key, node] : working_lat)
+			nodes.emplace(node.val, &node);
+		std::unordered_set<TreeNode*> visited;
+		std::vector<std::vector<TreeNode*>> groups;
+		for (const auto& [key, node] : working_lat) {
+			if (!visited.insert(node.val).second)
+				continue;
+			auto& group = groups.emplace_back();
+			std::vector<TreeNode*> pending{node.val};
+			while (!pending.empty()) {
+				auto* current = pending.back();
+				pending.pop_back();
+				group.push_back(current);
+				for (const auto& [edge, ind] : nodes.at(current)->inds) {
+					if (ind.edge_size() != 2)
+						continue;
+					auto* neighbor = ind.nb_node()->second.val;
+					if (visited.insert(neighbor).second)
+						pending.push_back(neighbor);
+				}
+			}
+		}
+		// Preserve the preprocessed-window frontier order within each component.
+		std::unordered_map<TreeNode*, std::size_t> order;
+		for (const auto& [key, node] : working_lat)
+			order.emplace(node.val, order.size());
+		for (auto& group : groups)
+			std::sort(group.begin(), group.end(), [&](auto* a, auto* b) { return order.at(a) < order.at(b); });
+		return groups;
+	}
+
+	void remove_working_edge(int edge) {
+		for (auto it = working_lat.edges.begin(); it != working_lat.edges.end(); ++it) {
+			if (working_edge_ids_.at(&*it) != edge)
+				continue;
+			const auto ind = it->front();
+			const auto key = ind->first;
+			working_edge_ids_.erase(&*it);
+			working_lat.del_edge(ind->second.node_itr, key);
+			break;
+		}
 	}
 };
 

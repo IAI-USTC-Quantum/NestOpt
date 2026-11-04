@@ -15,6 +15,8 @@ This directory contains 38 tensor networks for testing contraction-order optimiz
 
 All bundled files use `log scale`, storing the log10 of each bond dimension. The library also supports the `linear scale` format described below. The input scale does not need to match the compile-time internal cost domain.
 
+The six Sycamore networks exclude the disconnected `INIT_3` initializer for the disabled qubit and its dimension-1 dangling index. This correction removes only the trivial factor 1; all other tensors and bond dimensions are unchanged. Compared with the earlier files, each network has one fewer tensor and bond. Tensor IDs after the removed initializer shift down by one; the remaining bond IDs do not change. Contraction trees saved for the earlier files must be remapped or rebuilt before use with these corrected networks.
+
 ## Using a Network in the Examples
 
 Select the network with `tensor_file` in an option file, for example:

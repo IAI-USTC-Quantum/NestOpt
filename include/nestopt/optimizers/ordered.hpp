@@ -25,6 +25,7 @@ class OrderedOptimizer {
 	// or ancestors. False leaves the tree unchanged. Time O(n^3), space O(n^2).
 	template <typename LatType, typename RandomEngine>
 	bool run(Agent<LatType>& agent, double, RandomEngine& rand) {
+		agent.validate_connected(connected);
 		auto& window = *agent.view();
 		const auto count = window.leaves->size();
 		if (count != 0 && count > std::numeric_limits<int>::max() / count)

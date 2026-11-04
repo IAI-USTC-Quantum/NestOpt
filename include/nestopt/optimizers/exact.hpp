@@ -27,6 +27,7 @@ class ExactOptimizer {
 	// False leaves the tree unchanged. Ancestors are never repaired here.
 	template <typename LatType>
 	bool run(Agent<LatType>& agent, double cost, std::default_random_engine& rand) {
+		agent.validate_connected(connected);
 		auto& window = *agent.view();
 		const auto& leaves = *window.leaves;
 		const auto count = leaves.size();

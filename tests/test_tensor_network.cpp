@@ -1,4 +1,5 @@
 #include "tree_test_support.hpp"
+#include "nestopt/builders/common.hpp"
 #include "nestopt/builders/random.hpp"
 #include "nestopt/optimizers/exact.hpp"
 #include "nestopt/optimizers/ordered.hpp"
@@ -236,7 +237,7 @@ void test_tree_order_load(const ct::TensorNetwork& tn, bool preprocess) {
 		const auto compact_tree = source.agent.compact_tree();
 		TestTree loaded(tn);
 		const auto original_leaves = loaded.leaves;
-		loaded.agent.load_tree(compact_tree);
+		load_tree(loaded.agent, compact_tree);
 		require(loaded.built && &loaded.agent.tree() == &loaded && loaded.leaves == original_leaves &&
 		            loaded.agent.state() == ct::Agent<>::State::idle, "load must build the bound Tree with original leaves");
 		same_structure(compact_tree, loaded.agent.compact_tree());
@@ -253,6 +254,7 @@ void test_tree_order_load(const ct::TensorNetwork& tn, bool preprocess) {
 		auto global = loaded.global_window();
 		ct::ExactOptimizer exact;
 		exact.connected = false;
+		loaded.agent.set_connected_nodes_only(false);
 		operations(global).optimize(global, exact, window_cost(global), rand);
 		operations(global).fix_cost();
 		reconstruct(loaded.tree, loaded.flat_edges);
@@ -271,7 +273,7 @@ void test_tree_order_load_limits() {
 		ct::CompactTree compact_tree;
 		if (size == 4)
 			compact_tree.contractions = {{2, 0}, {3, 1}, {2, 3}};
-		tree.agent.load_tree(compact_tree);
+		load_tree(tree.agent, compact_tree);
 		require(tree.built, "nonempty trees, including a scalar singleton, must build");
 		same_structure(compact_tree, tree.agent.compact_tree());
 		if (tree.tree)
@@ -284,12 +286,12 @@ void test_tree_order_load_limits() {
 		tn.node_indices.resize(4);
 		TestTree tree(tn);
 		bool failed = false;
-		try { tree.agent.load_tree(compact_tree); } catch (const std::invalid_argument&) { failed = true; }
+		try { load_tree(tree.agent, compact_tree); } catch (const std::invalid_argument&) { failed = true; }
 		require(failed && !tree.built && !tree.tree && tree.agent.state() == ct::Agent<>::State::idle,
 		        "invalid topology or slice must fail before installing a tree");
 		for (const auto* leaf : tree.leaves)
 			require(!leaf->parent, "failed load must detach original leaves");
-		tree.agent.load_tree(ct::CompactTree{{{2, 0}, {3, 1}, {2, 3}}, {}});
+		load_tree(tree.agent, ct::CompactTree{{{2, 0}, {3, 1}, {2, 3}}, {}});
 		require(tree.built, "valid load after invalid input must work");
 	}
 }
@@ -316,7 +318,7 @@ void check_tree_copy(const TestTree<ct::TensorNetwork>& source) {
 	// Load creates its own Tree and binds it; no original TN or placeholder Tree is needed.
 	std::unique_ptr<ct::Tree<>> loaded_tree;
 	ct::Agent loaded_agent;
-	loaded_tree = loaded_agent.load_tree(*from_file);
+	loaded_tree = load_tree(loaded_agent, *from_file);
 	auto& loaded = *loaded_tree;
 	require(loaded.built && &loaded_agent.tree() == &loaded && loaded_agent.state() == ct::Agent<>::State::idle,
 	        "load must create a built Tree, bind it and return to idle");
@@ -364,6 +366,7 @@ void check_tree_copy(const TestTree<ct::TensorNetwork>& source) {
 	std::default_random_engine rand(19);
 	ct::ExactOptimizer exact;
 	exact.connected = false;
+	loaded_agent.set_connected_nodes_only(false);
 	loaded_agent.optimize(global, exact, window_cost(global), rand);
 	TestOptimizer repair{[](ct::Agent<>& current) { current.fix_cost(); }};
 	loaded_agent.optimize(global, repair, window_cost(global), rand);
@@ -406,14 +409,14 @@ void test_tree_input_errors() {
 		std::unique_ptr<ct::Tree<>> recovered;
 		ct::Agent loader;
 		std::istringstream input(text.substr(0, i));
-		try { recovered = loader.load_tree(input); } catch (const std::exception&) { failed = true; }
+		try { recovered = load_tree(loader, input); } catch (const std::exception&) { failed = true; }
 		require(failed && loader.state() == ct::Agent<>::State::idle,
 		        "truncated input must fail and restore idle state");
 		failed = false;
 		try { loader.tree(); } catch (const std::logic_error&) { failed = true; }
 		require(failed, "failed loading must leave the Agent unbound");
 		std::istringstream complete(text);
-		recovered = loader.load_tree(complete);
+		recovered = load_tree(loader, complete);
 		require(recovered->built && &loader.tree() == recovered.get(), "valid stream load must bind the generated Tree");
 	}
 }
@@ -427,7 +430,7 @@ void test_loaded_tree_lifetime() {
 		std::stringstream input;
 		source.agent.save_tree(input);
 		{
-			auto loaded = from_file ? loader.load_tree(input) : loader.load_tree(source);
+			auto loaded = from_file ? load_tree(loader, input) : load_tree(loader, source);
 			require(loader.has_tree() && &loader.tree() == loaded.get(), "load must bind the Agent");
 			require(loaded->global_window().leaves->size() == source.leaves.size(),
 			        "load must preserve the original tensor frontier");
@@ -456,7 +459,7 @@ void test_v1_preprocessed_tree() {
 	input << "0 1 -1 0 " << ct::cost_domain::weight_identity() << ' ' << cost << ' ' << weight
 	      << ' ' << cost << " 2 2 0\n1 2\n1\n0 2\n0\n0\n";
 	ct::Agent loader;
-	auto loaded = loader.load_tree(input);
+	auto loaded = load_tree(loader, input);
 	require(loaded->leaves.size() == 2 && loaded->leaves[0]->val.tensor_id == 0 &&
 	            loaded->leaves[1]->val.tensor_id == 1, "v1 load must recover original tensor leaves");
 	require(loaded->global_window().internal_nodes->size() == 1,
@@ -508,7 +511,7 @@ void test_structure() {
 		tree.clear();
 		std::unique_ptr<ct::Tree<>> loaded;
 		ct::Agent loader;
-		loaded = loader.load_tree(*saved);
+		loaded = load_tree(loader, *saved);
 		require(loaded->built && &loader.tree() == loaded.get(), "tree load must create and bind a new Tree");
 		if (loaded->tree)
 			reconstruct(loaded->tree, loaded->flat_edges);
@@ -541,7 +544,7 @@ void test_structure() {
 	tree.tree->val.contraction_cost = 789.;
 	std::unique_ptr<ct::Tree<>> loaded;
 	ct::Agent loader;
-	loaded = loader.load_tree(*saved);
+	loaded = load_tree(loader, *saved);
 	reconstruct(loaded->tree, loaded->flat_edges);
 	require(loader.compact_tree().contractions == expected, "repair must not change topology");
 	require(tree.tree->val.contraction_cost == 789., "loading must not replace an existing Tree");
@@ -575,7 +578,7 @@ void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 	near(agent.tree_memory(), 100.);
 	std::unique_ptr<ct::Tree<>> repaired;
 	ct::Agent repaired_agent;
-	repaired = repaired_agent.load_tree(*stale);
+	repaired = load_tree(repaired_agent, *stale);
 	near(repaired_agent.tree_cost(), cost);
 	near(repaired_agent.tree_memory(), memory);
 	for (auto* node : ct::slice_nodes(repaired->tree))
@@ -585,13 +588,13 @@ void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 	        "loading a copy must not change the original Tree");
 	near(agent.tree_memory(), 100.);
 	bool failed = false;
-	try { auto loaded = agent.load_tree(*saved); } catch (const std::logic_error&) { failed = true; }
+	try { auto loaded = load_tree(agent, *saved); } catch (const std::logic_error&) { failed = true; }
 	require(failed && &agent.tree() == &target && agent.state() == ct::Agent<>::State::idle,
 	        "load must reject an already bound Agent without modifying its Tree");
 	std::stringstream bound_input;
 	saved->write(bound_input);
 	failed = false;
-	try { auto loaded = agent.load_tree(bound_input); } catch (const std::logic_error&) { failed = true; }
+	try { auto loaded = load_tree(agent, bound_input); } catch (const std::logic_error&) { failed = true; }
 	require(failed && bound_input.tellg() == std::streampos(0), "bound Agent must reject load before reading input");
 	{
 		auto global = target.preprocessed_window();
@@ -599,13 +602,13 @@ void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 			const auto in_optimizer = current.duplicate_tree();
 			check_tree_copy(target);
 			failed = false;
-			try { auto loaded = current.load_tree(*in_optimizer); } catch (const std::logic_error&) { failed = true; }
+			try { auto loaded = load_tree(current, *in_optimizer); } catch (const std::logic_error&) { failed = true; }
 			require(failed && current.state() == ct::Agent<>::State::optimize && current.view() == &global,
 			        "duplicate is allowed during optimize, load is not");
 			std::stringstream input;
 			current.save_tree(input);
 			failed = false;
-			try { auto loaded = current.load_tree(input); } catch (const std::logic_error&) { failed = true; }
+			try { auto loaded = load_tree(current, input); } catch (const std::logic_error&) { failed = true; }
 			require(failed && input.tellg() == std::streampos(0) &&
 			            current.state() == ct::Agent<>::State::optimize && current.view() == &global,
 			        "stream load must require idle before reading any input");
@@ -623,7 +626,7 @@ void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 	for (int repeat = 0; repeat < 2; ++repeat) {
 		std::unique_ptr<ct::Tree<>> loaded;
 		ct::Agent loader;
-		loaded = loader.load_tree(*saved);
+		loaded = load_tree(loader, *saved);
 		require(&loader.tree() == loaded.get() && loaded->built && loader.state() == ct::Agent<>::State::idle && !loader.view(),
 		        "load must bind the new Tree and leave it built");
 		same_structure(structure, loader.compact_tree());
@@ -631,7 +634,7 @@ void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 		            loader.tree_cost() == cost && loader.tree_memory() == memory, "tree copy must restore state before slicing");
 		std::unique_ptr<ct::Tree<>> loaded_slice;
 		ct::Agent slice_agent;
-		loaded_slice = slice_agent.load_tree(*sliced);
+		loaded_slice = load_tree(slice_agent, *sliced);
 		same_structure(sliced_structure, slice_agent.compact_tree());
 		require(slice_agent.tree_cost() == sliced_cost, "sliced tree copy must restore the cost cache");
 		require(slice_agent.slice().edge != first_slice.edge, "restored slice must not be selected again");
@@ -643,16 +646,16 @@ void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 	target.clear();
 	std::unique_ptr<ct::Tree<>> loaded;
 	ct::Agent loader;
-	loaded = loader.load_tree(*moved);
+	loaded = load_tree(loader, *moved);
 	same_structure(sliced_structure, loader.compact_tree());
 	require(!copied, "moving ownership must not move the Tree object");
 	ct::Tree unbuilt(tn);
 	std::unique_ptr<ct::Tree<>> retried;
 	ct::Agent retry;
 	failed = false;
-	try { retried = retry.load_tree(unbuilt); } catch (const std::logic_error&) { failed = true; }
+	try { retried = load_tree(retry, unbuilt); } catch (const std::logic_error&) { failed = true; }
 	require(failed && !retried && retry.state() == ct::Agent<>::State::idle, "failed load must leave the Agent idle and unbound");
-	retried = retry.load_tree(*saved);
+	retried = load_tree(retry, *saved);
 	same_structure(structure, retry.compact_tree());
 }
 
@@ -674,6 +677,7 @@ void test_operations(const ct::TensorNetwork& tn, bool preprocess) {
 	ct::ExactOptimizer exact;
 	exact.connected = false;
 	exact.randomness = 0.;
+	agent.set_connected_nodes_only(false);
 	operations(global).optimize(global, exact, window_cost(global), rand);
 	check_structure(agent, original_leaves);
 	operations(global).fix_cost();
@@ -736,6 +740,9 @@ void test_datasets(const std::filesystem::path& directory) {
 		check_roundtrip(tn);
 		ct::Tree tree(tn);
 		check_input(tn, tree);
+		if (entry.path().filename().string().starts_with("sycamore53_"))
+			require(ct::disconnect(tree.working_lat).size() == 1,
+			        "Sycamore datasets must exclude the disconnected disabled-qubit initializer");
 		if (entry.path().filename() == "zuchongzhi83_12.txt") {
 			ct::Agent<> agent;
 			agent.work_on(tree);

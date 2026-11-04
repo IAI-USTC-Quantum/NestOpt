@@ -8,7 +8,7 @@ set(NESTOPT_NET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/net"
 set(NESTOPT_COST_DOMAIN "LINEAR" CACHE STRING "Cost domain: LINEAR or LOG")
 set_property(CACHE NESTOPT_COST_DOMAIN PROPERTY STRINGS LINEAR LOG)
 option(NESTOPT_BUILD_TESTS "Build library regression tests" ON)
-option(NESTOPT_BUILD_EXAMPLES "Build the one-level and two-level optimization examples" ON)
+option(NESTOPT_BUILD_EXAMPLES "Build the optimization examples" ON)
 option(NESTOPT_ENABLE_NATIVE_FAST_MATH "Use -Ofast -march=native" ON)
 option(NESTOPT_ENABLE_FRAME_POINTER "Keep frame pointers for profiling" ON)
 option(NESTOPT_ENABLE_DEBUG_CHECKS "Keep structural checks in optimized builds" OFF)
@@ -61,6 +61,12 @@ if(NESTOPT_BUILD_EXAMPLES)
 	add_executable(nestopt_two_level source/run_two_level.cpp)
 	target_link_libraries(nestopt_two_level PRIVATE nestopt::core)
 	set_target_properties(nestopt_two_level PROPERTIES OUTPUT_NAME two_level.out)
+	add_executable(nestopt_simulated_annealing source/run_simulated_annealing.cpp)
+	target_link_libraries(nestopt_simulated_annealing PRIVATE nestopt::core)
+	set_target_properties(nestopt_simulated_annealing PROPERTIES OUTPUT_NAME simulated_annealing.out)
+	add_executable(nestopt_forest source/run_forest.cpp)
+	target_link_libraries(nestopt_forest PRIVATE nestopt::core)
+	set_target_properties(nestopt_forest PROPERTIES OUTPUT_NAME forest.out)
 endif()
 
 if(NESTOPT_BUILD_TESTS)
@@ -76,7 +82,7 @@ if(NESTOPT_BUILD_TESTS)
 				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_dependencies.cmake)
 		endif()
 	endif()
-	foreach(name IN ITEMS option periodic_timer logsum tree_window tree_exact tree_ordered tree_slice)
+	foreach(name IN ITEMS option periodic_timer budget_timer logsum tree_window window_strategies tree_exact tree_ordered tree_slice greedy_builder simulated_annealing restarts forest components)
 		add_executable(test_${name} tests/test_${name}.cpp)
 		target_link_libraries(test_${name} PRIVATE nestopt::core)
 		set_target_properties(test_${name} PROPERTIES OUTPUT_NAME test_${name}.out)
@@ -87,6 +93,32 @@ if(NESTOPT_BUILD_TESTS)
 	target_link_libraries(test_tensor_network PRIVATE nestopt::core)
 	add_test(NAME tensor_network COMMAND test_tensor_network "${CMAKE_CURRENT_SOURCE_DIR}/tn")
 	if(NESTOPT_BUILD_EXAMPLES)
+		add_test(NAME components_programs COMMAND ${CMAKE_COMMAND}
+			-DONE=$<TARGET_FILE:nestopt_one_level>
+			-DTWO=$<TARGET_FILE:nestopt_two_level>
+			-DSA=$<TARGET_FILE:nestopt_simulated_annealing>
+			-DFOREST=$<TARGET_FILE:nestopt_forest>
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/components_programs
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_components.cmake)
+		set_tests_properties(components_programs PROPERTIES TIMEOUT 120)
+		add_test(NAME greedy_programs COMMAND ${CMAKE_COMMAND}
+			-DONE=$<TARGET_FILE:nestopt_one_level>
+			-DTWO=$<TARGET_FILE:nestopt_two_level>
+			-DSA=$<TARGET_FILE:nestopt_simulated_annealing>
+			-DFOREST=$<TARGET_FILE:nestopt_forest>
+			-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/peps12_12.txt
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/greedy_programs
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_greedy_builder.cmake)
+		set_tests_properties(greedy_programs PROPERTIES TIMEOUT 120)
+		add_test(NAME restarts_programs COMMAND ${CMAKE_COMMAND}
+			-DONE=$<TARGET_FILE:nestopt_one_level>
+			-DTWO=$<TARGET_FILE:nestopt_two_level>
+			-DSA=$<TARGET_FILE:nestopt_simulated_annealing>
+			-DFOREST=$<TARGET_FILE:nestopt_forest>
+			-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/peps12_12.txt
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/restarts_programs
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_restarts.cmake)
+		set_tests_properties(restarts_programs PROPERTIES TIMEOUT 120)
 		foreach(dataset IN ITEMS peps12_12 zuchongzhi83_12)
 			add_test(NAME one_level_${dataset} COMMAND ${CMAKE_COMMAND}
 				-DPROGRAM=$<TARGET_FILE:nestopt_one_level>
@@ -95,6 +127,18 @@ if(NESTOPT_BUILD_TESTS)
 				-DWORK=${CMAKE_CURRENT_BINARY_DIR}/one_level_${dataset}
 				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_one_level.cmake)
 			set_tests_properties(one_level_${dataset} PROPERTIES TIMEOUT 120)
+			add_test(NAME simulated_annealing_${dataset} COMMAND ${CMAKE_COMMAND}
+				-DPROGRAM=$<TARGET_FILE:nestopt_simulated_annealing>
+				-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/${dataset}.txt
+				-DWORK=${CMAKE_CURRENT_BINARY_DIR}/simulated_annealing_${dataset}
+				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulated_annealing.cmake)
+			set_tests_properties(simulated_annealing_${dataset} PROPERTIES TIMEOUT 120)
+			add_test(NAME forest_${dataset} COMMAND ${CMAKE_COMMAND}
+				-DPROGRAM=$<TARGET_FILE:nestopt_forest>
+				-DTENSOR=${CMAKE_CURRENT_SOURCE_DIR}/tn/${dataset}.txt
+				-DWORK=${CMAKE_CURRENT_BINARY_DIR}/forest_${dataset}
+				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_forest.cmake)
+			set_tests_properties(forest_${dataset} PROPERTIES TIMEOUT 120)
 		endforeach()
 		add_test(NAME two_level_smoke COMMAND ${CMAKE_COMMAND}
 			-DPROGRAM=$<TARGET_FILE:nestopt_two_level>

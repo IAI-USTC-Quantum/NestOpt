@@ -2,6 +2,7 @@
 #define NESTOPT_AGENT_HPP
 
 #include "nestopt/tree/contract.hpp"
+#include "nestopt/tree/connectivity.hpp"
 #include "nestopt/slice/slice.hpp"
 #include "nestopt/optimizers/counted.hpp"
 #include "nestopt/tree/io.hpp"
@@ -17,7 +18,7 @@ template <typename LatType = TensorNetwork> class Agent {
   public:
 	using Window = TreeWindow<LatType>;
 	using Backup = typename Window::Backup;
-	enum class State { idle, build, load, optimize, slice };
+	enum class State { idle, build, optimize, slice };
 	State state() const noexcept { return state_; }
 	bool has_tree() const noexcept { return tree_ != nullptr; }
 
@@ -27,22 +28,86 @@ template <typename LatType = TensorNetwork> class Agent {
 	Agent(Agent&&) = delete;
 	Agent& operator=(Agent&&) = delete;
 	~Agent() {
-		if (tree_)
+		if (tree_) {
 			tree_->agent_tree_ = nullptr;
+			tree_->agent_component_ = nullptr;
+		}
 	}
 
-	// Binding does not build or modify the tree. Switching is allowed only while idle.
+	// Bind the complete tree for building or a search with filtered local roots.
 	void work_on(Tree<LatType>& tree) {
+		bind(tree, tree.tree, false);
+	}
+
+	// Search a single connected component, preserving the explicit merges above it.
+	void work_on(Tree<LatType>& tree, TreeNode* component_root) {
 		if (state_ != State::idle)
 			throw std::logic_error("work_on requires an idle Agent");
-		if (tree_ == &tree)
-			return;
-		if (tree.agent_tree_)
-			throw std::logic_error("a Tree can have only one Agent");
-		if (tree_)
-			tree_->agent_tree_ = nullptr;
-		tree_ = &tree;
-		tree_->agent_tree_ = &tree_;
+		const auto roots = tree.component_roots();
+		if (std::find(roots.begin(), roots.end(), component_root) == roots.end())
+			throw std::invalid_argument("work_on requires a connected-component root of this Tree");
+		bind(tree, component_root, true);
+	}
+
+	TreeNode* component_root() const noexcept {
+		return tree_ ? (component_bound_ ? component_root_ : tree_->tree) : nullptr;
+	}
+	bool component_scoped() const noexcept { return tree_ && component_bound_; }
+	double component_cost() const {
+		const auto* root = component_root();
+		if (!root)
+			throw std::logic_error("component_cost requires a bound component of a built Tree");
+		return root->val.contraction_cost;
+	}
+
+	bool connected_nodes_only() const noexcept { return connected_nodes_only_; }
+	void set_connected_nodes_only(bool value) {
+		if (state_ != State::idle)
+			throw std::logic_error("set_connected_nodes_only requires an idle Agent");
+		if (value && tree_ && tree_->built)
+			require_component_separated();
+		connected_nodes_only_ = value;
+	}
+	void validate_connected(bool connected) const {
+		if (!connected_nodes_only_ && connected)
+			throw std::invalid_argument("connected_nodes_only=false requires connected=false");
+	}
+	void validate_connected_tree() const {
+		if (connected_nodes_only_)
+			require_component_separated();
+	}
+
+	// Connectivity refers to original tensors below this root, not its last merge.
+	bool is_connected(const TreeNode* root) const {
+		if (const auto it = connectivity_.find(root); it != connectivity_.end())
+			return it->second;
+		bool connected = root->is_leaf();
+		if (!connected && share_index(root->left_child->val, root->right_child->val))
+			connected = (is_connected(root->left_child) && is_connected(root->right_child)) ||
+			            connected_tensor_subnetwork(root);
+		connectivity_.emplace(root, connected);
+		return connected;
+	}
+	bool window_root_allowed(const TreeNode* root) const {
+		return !connected_nodes_only_ || is_connected(root);
+	}
+
+	// A rotation changes only lower's tensor set; upper and its ancestors keep theirs.
+	void invalidate_connectivity(const TreeNode* root) { connectivity_.erase(root); }
+
+	// Keep unrelated components out of relative acceptance decisions.
+	TreeNode* acceptance_root(TreeNode* root) const {
+		auto* boundary = current().root;
+		if (!connected_nodes_only_)
+			return boundary;
+		auto* result = root;
+		for (auto* node = root; node; node = node->parent) {
+			if (is_connected(node))
+				result = node;
+			if (node == boundary)
+				return result;
+		}
+		throw std::invalid_argument("acceptance root lies outside the current window");
 	}
 
 	// Nonnull only while an optimizer is running. Nested calls temporarily replace it.
@@ -66,6 +131,7 @@ template <typename LatType = TensorNetwork> class Agent {
 		if (target.working_lat.empty())
 			throw std::invalid_argument("cannot build an empty tensor network");
 		StateScope scope(*this, State::build);
+		connectivity_.clear();
 		preprocessor.run(target.working_lat, net::no_absorb(), Contract{target.flat_edges});
 		const auto leaf_count = target.working_lat.size();
 		if (leaf_count == 1) {
@@ -116,33 +182,16 @@ template <typename LatType = TensorNetwork> class Agent {
 		const int edge = choose_slice(nodes, target.flat_edges);
 		const Slice result{edge, cost_domain::weight_score_to_log(target.flat_edges.edge_weight[edge])};
 		target.slices.reserve(target.slices.size() + 1);
-		remove_working_edge(target, edge);
+		target.remove_working_edge(edge);
 		apply_slice(nodes, target.flat_edges, edge);
 		target.slices.push_back(result);
+		// Slicing can split a component. Rebind explicitly before another scoped search.
+		component_root_ = nullptr;
+		connectivity_.clear();
 		return result;
 	}
 
-	// Export the whole current tree, including contractions below preprocessed leaves.
-	// Original tensor ids are stable slots, not positions in a shrinking list.
-	CompactTree compact_tree() const {
-		const auto& target = tree();
-		if (!target.built)
-			throw std::logic_error("compact_tree requires a built Tree");
-		CompactTree result{{}, target.slices};
-		if (!target.tree)
-			return result;
-		std::vector<int> active;
-		tree::traverse(static_cast<const TreeNode*>(target.tree), [&](const TreeNode* node) {
-			if (node->is_leaf()) {
-				active.push_back(node->val.tensor_id);
-			} else {
-				const int right = active.back();
-				active.pop_back();
-				result.contractions.emplace_back(active.back(), right);
-			}
-		});
-		return result;
-	}
+	CompactTree compact_tree() const { return tree().compact_tree(); }
 
 	// Copy the whole bound Tree, not only the current window. Leave caches as-is.
 	std::unique_ptr<Tree<LatType>> duplicate_tree() const {
@@ -152,84 +201,6 @@ template <typename LatType = TensorNetwork> class Agent {
 	// Serialize the bound Tree directly; no full-tree copy is needed.
 	void save_tree(std::ostream& output) const requires std::is_same_v<LatType, TensorNetwork> {
 		tree().write(output);
-	}
-
-	// Load creates and binds a new Tree. Destroying it also unbinds this Agent.
-	[[nodiscard]] std::unique_ptr<Tree<LatType>> load_tree(const Tree<LatType>& source) {
-		check_load_state();
-		StateScope scope(*this, State::load);
-		auto loaded = source.duplicate();
-		bind_loaded_tree(*loaded);
-		return loaded;
-	}
-
-	[[nodiscard]] std::unique_ptr<Tree<LatType>> load_tree(std::istream& input)
-	    requires std::is_same_v<LatType, TensorNetwork> {
-		check_load_state();
-		StateScope scope(*this, State::load);
-		auto loaded = Tree<LatType>::read(input);
-		bind_loaded_tree(*loaded);
-		return loaded;
-	}
-
-	// Contraction order input supplies topology; the bound, unbuilt Tree supplies the original TN.
-	void load_tree(const CompactTree& compact_tree) {
-		auto& target = tree();
-		if (state_ != State::idle || target.built || target.tree)
-			throw std::logic_error("loading a contraction order requires an idle Agent and an unbuilt Tree");
-		StateScope scope(*this, State::load);
-		const auto count = target.leaves.size();
-		if (count == 0)
-			throw std::invalid_argument("cannot load a contraction order into an empty tensor network");
-		if (compact_tree.contractions.size() != (count ? count - 1 : 0))
-			throw std::invalid_argument("contraction order must contain node_count - 1 contractions");
-		std::vector<TreeNode*> active(count);
-		for (auto* leaf : target.leaves) {
-			const int id = leaf->val.tensor_id;
-			if (!leaf->is_leaf() || id < 0 || static_cast<std::size_t>(id) >= count || active[id])
-				throw std::invalid_argument("loading a contraction order requires the original tensor leaves");
-			active[id] = leaf;
-		}
-		std::vector<bool> sliced(target.flat_edges.edge_weight.size(), false);
-		for (const auto& slice : compact_tree.slices) {
-			if (slice.edge < 0 || static_cast<std::size_t>(slice.edge) >= sliced.size() || sliced[slice.edge] ||
-			    slice.log_dimension < 0. ||
-			    (std::bit_cast<std::uint64_t>(slice.log_dimension) & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL)
-				throw std::invalid_argument("invalid or repeated sliced bond");
-			sliced[slice.edge] = true;
-		}
-		std::vector<std::unique_ptr<TreeNode>> nodes;
-		nodes.reserve(compact_tree.contractions.size());
-		try {
-			for (const auto [a, b] : compact_tree.contractions) {
-				if (a < 0 || b < 0 || static_cast<std::size_t>(a) >= count || static_cast<std::size_t>(b) >= count ||
-				    a == b || !active[a] || !active[b])
-					throw std::invalid_argument("contraction must use two distinct active tensor ids");
-				auto node = std::make_unique<TreeNode>();
-				node->set_children(active[a], active[b]);
-				active[a] = node.get();
-				active[b] = nullptr;
-				nodes.push_back(std::move(node));
-			}
-			// Remove sliced indices before evaluating contractions, avoiding unsliced intermediates.
-			target.slices = compact_tree.slices;
-			for (const auto& slice : compact_tree.slices) {
-				remove_working_edge(target, slice.edge);
-				apply_slice(target.leaves, target.flat_edges, slice.edge);
-			}
-			for (auto& node : nodes)
-				contract(*node, node->left_child, node->right_child, target.flat_edges);
-		} catch (...) {
-			for (auto* leaf : target.leaves)
-				leaf->parent = nullptr;
-			throw;
-		}
-		for (auto* node : active)
-			if (node)
-				target.tree = node;
-		for (auto& node : nodes)
-			node.release();
-		target.built = true;
 	}
 
 	// Read the tree's cumulative cache without repairing it.
@@ -258,9 +229,12 @@ template <typename LatType = TensorNetwork> class Agent {
 	bool optimize(Window& sub_window, Optimizer&& optimizer, double cost, RandomEngine& rand) {
 		if (!tree().built || (state_ != State::idle && state_ != State::optimize))
 			throw std::logic_error("optimize requires a built Tree and an idle or optimizing Agent");
+		if (state_ == State::idle)
+			validate_connected_tree();
 		StateScope scope(*this, State::optimize);
 		auto* parent = view_;
 		check_owner(sub_window);
+		check_boundary(sub_window, parent ? parent->root : component_root());
 #ifndef NDEBUG
 		if (parent)
 			for (auto* leaf : *sub_window.leaves)
@@ -278,6 +252,7 @@ template <typename LatType = TensorNetwork> class Agent {
 			if (switching)
 				optimizer.init(*this);
 			const bool success = optimizer.run(*this, cost, rand);
+			invalidate_connectivity(sub_window);
 			if (switching)
 				optimizer.finish(*this, parent);
 			if (parent && switching) {
@@ -287,6 +262,7 @@ template <typename LatType = TensorNetwork> class Agent {
 			view_ = parent;
 			return success;
 		} catch (...) {
+			invalidate_connectivity(sub_window);
 			// A failed builder can leave incomplete links. Restore before further work.
 			if (parent)
 				clear_available_nodes(*parent);
@@ -343,6 +319,7 @@ template <typename LatType = TensorNetwork> class Agent {
 #endif
 		std::iter_swap(root_pos, window.internal_nodes->end() - 1);
 		ReuseContract combine{window.flat_edges, *window.internal_nodes};
+		invalidate_connectivity(window);
 		clear_available_nodes(window);
 		[[maybe_unused]] auto* result = builder.run(lat, net::no_absorb(), combine, rand);
 #ifndef NDEBUG
@@ -367,6 +344,8 @@ template <typename LatType = TensorNetwork> class Agent {
 	// Restore the subtree and, when active, maintain the caller's count layer and roots.
 	void restore(Window& sub_window, const Backup& saved) {
 		check_owner(sub_window);
+		if (view_)
+			check_boundary(sub_window, view_->root);
 		if (!view_) {
 			restore_window(sub_window, saved);
 			return;
@@ -417,7 +396,10 @@ template <typename LatType = TensorNetwork> class Agent {
 	}
 	const std::vector<TreeNode*>& available_nodes() const { return current().available_nodes_; }
 	void clear_available_nodes() { clear_available_nodes(current()); }
-	void update_available_nodes(Window& sub_window) { update_available_nodes(current(), sub_window); }
+	void update_available_nodes(Window& sub_window) {
+		invalidate_connectivity(sub_window);
+		update_available_nodes(current(), sub_window);
+	}
 
 	void set_leaves(std::vector<TreeNode*> leaves) {
 		auto& window = current();
@@ -433,6 +415,7 @@ template <typename LatType = TensorNetwork> class Agent {
 	}
 	void refresh_nodes(Window& window) {
 		check_owner(window);
+		connectivity_.clear();
 		std::vector<TreeNode*> nodes;
 		visit_window_internal_nodes(window.root, *window.leaves, [&](auto* node) { nodes.push_back(node); });
 		*window.internal_nodes = std::move(nodes);
@@ -491,8 +474,20 @@ template <typename LatType = TensorNetwork> class Agent {
 	};
 
 	Tree<LatType>* tree_ = nullptr;
+	TreeNode* component_root_ = nullptr;
+	bool component_bound_ = false;
+	bool connected_nodes_only_ = true;
+	mutable std::unordered_map<const TreeNode*, bool> connectivity_;
 	Window* view_ = nullptr;
 	State state_ = State::idle;
+
+	void require_component_separated() const {
+		if (!tree().is_component_separated())
+			throw std::invalid_argument(
+			    "connected_nodes_only=true requires a component-separated contraction tree: "
+			    "each component must be a complete subtree with connected contractions inside; "
+			    "use connected_nodes_only=false and connected=false for an unrestricted search");
+	}
 
 	struct StateScope {
 		Agent& agent;
@@ -501,36 +496,30 @@ template <typename LatType = TensorNetwork> class Agent {
 		~StateScope() { agent.state_ = previous; }
 	};
 
-	void check_load_state() const {
-		if (state_ != State::idle || tree_)
-			throw std::logic_error("load_tree requires an idle Agent without a bound Tree");
+	void bind(Tree<LatType>& tree, TreeNode* root, bool component) {
+		if (state_ != State::idle)
+			throw std::logic_error("work_on requires an idle Agent");
+		if (tree.agent_tree_ && tree_ != &tree)
+			throw std::logic_error("a Tree can have only one Agent");
+		if (tree_) {
+			tree_->agent_tree_ = nullptr;
+			tree_->agent_component_ = nullptr;
+		}
+		tree_ = &tree;
+		connectivity_.clear();
+		component_root_ = root;
+		component_bound_ = component;
+		tree.agent_tree_ = &tree_;
+		tree.agent_component_ = &component_root_;
 	}
 
-	void bind_loaded_tree(Tree<LatType>& loaded) {
-		if (loaded.tree) {
-			tree::traverse(loaded.tree, [](TreeNode* node) {
-				if (node->is_leaf()) {
-					node->val.contraction_cost = cost_domain::additive_zero();
-					node->val.hist_max_weight = node->val.this_weight;
-				} else {
-					fix_node_cost(node);
-				}
-			});
-		}
-		tree_ = &loaded;
-		loaded.agent_tree_ = &tree_;
-	}
-
-	static void remove_working_edge(Tree<LatType>& target, int edge) {
-		for (auto it = target.working_lat.edges.begin(); it != target.working_lat.edges.end(); ++it) {
-			if (target.working_edge_ids_.at(&*it) != edge)
-				continue;
-			const auto ind = it->front();
-			const auto key = ind->first;
-			target.working_edge_ids_.erase(&*it);
-			target.working_lat.del_edge(ind->second.node_itr, key);
-			break;
-		}
+	static void check_boundary(const Window& window, TreeNode* boundary) {
+		if (!boundary)
+			throw std::logic_error("rebind the Agent before optimizing after slicing");
+		for (auto* node = window.root; node; node = node->parent)
+			if (node == boundary)
+				return;
+		throw std::invalid_argument("optimization window lies outside the bound component or parent window");
 	}
 
 	static std::size_t minimum_window_size(std::size_t size) {
@@ -590,7 +579,7 @@ template <typename LatType = TensorNetwork> class Agent {
 	}
 
 	// Counts must already belong to the parent layer. Only update candidate membership.
-	static void update_available_nodes(Window& window, const Window& sub_window) {
+	void update_available_nodes(Window& window, const Window& sub_window) {
 #ifndef NDEBUG
 		if (&sub_window.owner_ != &window.owner_)
 			throw std::invalid_argument("sub-window belongs to a different tree");
@@ -601,7 +590,7 @@ template <typename LatType = TensorNetwork> class Agent {
 #endif
 		if (window.last_sub_window_size_ == 0)
 			return;
-		const auto min_size = minimum_window_size(window.last_sub_window_size_);
+		const auto min_size = window.minimum_sub_window_size_;
 		for (auto* node : *sub_window.internal_nodes) {
 #ifndef NDEBUG
 			if (std::find(window.internal_nodes->begin(), window.internal_nodes->end(), node) == window.internal_nodes->end())
@@ -609,7 +598,7 @@ template <typename LatType = TensorNetwork> class Agent {
 #endif
 			if (node == sub_window.root)
 				continue;
-			if (node->val.leaf_num >= min_size)
+			if (node->val.leaf_num >= min_size && window_root_allowed(node))
 				insert_available_node(window, node);
 			else
 				erase_available_node(window, node);
@@ -637,20 +626,38 @@ template <typename LatType = TensorNetwork> class Agent {
 		window.available_index_.erase(it);
 	}
 
-	static void rebuild_available_nodes(Window& window, std::size_t size) {
+	void rebuild_available_nodes(Window& window, std::size_t size) {
 		window.available_index_.clear();
 		window.available_nodes_.clear();
 		window.available_index_.reserve(window.internal_nodes->size());
 		window.available_nodes_.reserve(window.internal_nodes->size());
-		const auto min_size = minimum_window_size(size);
+		auto min_size = minimum_window_size(size);
+		if (connected_nodes_only_ && !is_connected(window.root)) {
+			std::size_t largest = 0;
+			for (auto* node : *window.internal_nodes)
+				if (window_root_allowed(node))
+					largest = std::max(largest, node->val.leaf_num);
+			min_size = std::max(std::size_t{3}, std::min(min_size, largest));
+			if (size == 2)
+				min_size = 2;
+		}
 		for (auto* node : *window.internal_nodes)
-			if (node->val.leaf_num >= min_size)
+			if (node->val.leaf_num >= min_size && window_root_allowed(node))
 				insert_available_node(window, node);
 		window.last_sub_window_size_ = size;
+		window.minimum_sub_window_size_ = min_size;
+	}
+
+	void invalidate_connectivity(const Window& window) {
+		if (connectivity_.empty())
+			return;
+		for (const auto* node : *window.internal_nodes)
+			connectivity_.erase(node);
 	}
 
 	// Restore without repairing ancestor caches or switching the active count layer.
-	static void restore_window(Window& window, const Backup& saved) {
+	void restore_window(Window& window, const Backup& saved) {
+		invalidate_connectivity(window);
 #ifndef NDEBUG
 		if (saved.owner_ != &window.owner_ || saved.root_ != window.root)
 			throw std::invalid_argument("backup belongs to a different window");
@@ -732,11 +739,9 @@ template <typename LatType = TensorNetwork> class Agent {
 #endif
 		return *view_;
 	}
-	void check_owner([[maybe_unused]] const Window& window) const {
-#ifndef NDEBUG
+	void check_owner(const Window& window) const {
 		if (&window.owner() != tree_)
 			throw std::invalid_argument("window belongs to a different tree");
-#endif
 	}
 };
 

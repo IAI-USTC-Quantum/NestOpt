@@ -168,9 +168,13 @@ void test_exact_minimum() {
 		for (int size : {3, 6, 4, 8, 5, 7, 3}) {
 			for (int trial = 0; trial < 3; ++trial) {
 				TestTree tree(make_lat(size));
+				tree.agent.set_connected_nodes_only(connected);
 				auto order = names(size);
 				std::shuffle(order.begin(), order.end(), rand);
-				tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>(order), rand);
+				if (connected)
+					tree.agent.build_tree(ct::NonPreprocess{}, ct::RandomBuilder{}, rand);
+				else
+					tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>(order), rand);
 				auto window = tree.global_window();
 				initialize_counts(window);
 				const auto leaves = *window.leaves;
@@ -347,6 +351,7 @@ void test_failure_and_trivial() {
 	require(internal_cost(window) == before, "failed exact changed window cost");
 	exact.connected = false;
 	exact.randomness = 0.;
+	disconnected.agent.set_connected_nodes_only(false);
 	require(operations(window).optimize(window, exact, window_cost(window), rand), "optimize forwards exact success");
 	near(internal_cost(window), reference_cost(window, false), "disconnected unrestricted result");
 	check_local_values(window);

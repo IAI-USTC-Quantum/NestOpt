@@ -84,12 +84,13 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 	      internal_nodes(std::make_shared<std::vector<TreeNode*>>(*other.internal_nodes)),
 	      flat_edges(other.flat_edges), owner_(other.owner_),
 	      last_sub_window_size_(other.last_sub_window_size_), available_nodes_(other.available_nodes_),
-	      available_index_(other.available_index_) {}
+	      available_index_(other.available_index_), minimum_sub_window_size_(other.minimum_sub_window_size_) {}
 	TreeWindow(TreeWindow&& other) noexcept
 	    : root(other.root), leaves(std::move(other.leaves)), internal_nodes(std::move(other.internal_nodes)),
 	      flat_edges(other.flat_edges), owner_(other.owner_),
 	      last_sub_window_size_(std::exchange(other.last_sub_window_size_, 0)),
-	      available_nodes_(std::move(other.available_nodes_)), available_index_(std::move(other.available_index_)) {}
+	      available_nodes_(std::move(other.available_nodes_)), available_index_(std::move(other.available_index_)),
+	      minimum_sub_window_size_(other.minimum_sub_window_size_) {}
 	TreeWindow& operator=(const TreeWindow&) = delete;
 	TreeWindow& operator=(TreeWindow&&) = delete;
 
@@ -131,6 +132,7 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 	std::size_t last_sub_window_size_ = 0;
 	std::vector<TreeNode*> available_nodes_;
 	std::unordered_map<TreeNode*, std::size_t> available_index_;
+	std::size_t minimum_sub_window_size_ = 0;
 };
 
 } // namespace nestopt

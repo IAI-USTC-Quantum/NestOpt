@@ -15,6 +15,8 @@
 
 随附文件均使用 `log scale`，保存 bond 维度的 log10 值。库也支持下面介绍的 `linear scale` 格式；输入文件的 scale 不需要与编译时的内部 cost domain 相同。
 
+六个 Sycamore 网络已去除 disabled qubit 对应的独立初态节点 `INIT_3` 及其维度为 1 的悬空指标。这项修正只去掉平凡因子 1，其余张量及 bond 维度不变。相比旧文件，每个网络的 tensor 和 bond 数量各减少一个；被删节点之后的 tensor ID 减一，其余 bond ID 不变。旧文件对应的缩并树需要重新映射或重新生成，不能直接用于修正后的网络。
+
 ## 在示例程序中使用
 
 在 option 文件中通过 `tensor_file` 选择网络，例如：

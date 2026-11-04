@@ -2,8 +2,107 @@
 #define NESTOPT_TREE_IO_HPP
 
 #include "nestopt/tree/tree.hpp"
+#include "nestopt/slice/slice.hpp"
 
 namespace nestopt {
+
+// Export the whole current tree, including contractions below preprocessed leaves.
+// Original tensor ids are stable slots, not positions in a shrinking list.
+template <typename LatType>
+CompactTree Tree<LatType>::compact_tree() const {
+	const auto& target = *this;
+	if (!target.built)
+		throw std::logic_error("compact_tree requires a built Tree");
+	CompactTree result{{}, target.slices};
+	if (!target.tree)
+		return result;
+	std::vector<int> active;
+	tree::traverse(static_cast<const TreeNode*>(target.tree), [&](const TreeNode* node) {
+		if (node->is_leaf()) {
+			active.push_back(node->val.tensor_id);
+		} else {
+			const int right = active.back();
+			active.pop_back();
+			result.contractions.emplace_back(active.back(), right);
+		}
+	});
+	return result;
+}
+
+// The unbuilt Tree supplies the original TN; input supplies topology and slices.
+template <typename LatType>
+void Tree<LatType>::load_tree(const CompactTree& compact_tree) {
+	auto& target = *this;
+	if (target.built || target.tree)
+		throw std::logic_error("loading a contraction order requires an unbuilt Tree");
+	const auto count = target.leaves.size();
+	if (count == 0)
+		throw std::invalid_argument("cannot load a contraction order into an empty tensor network");
+	if (compact_tree.contractions.size() != (count ? count - 1 : 0))
+		throw std::invalid_argument("contraction order must contain node_count - 1 contractions");
+	std::vector<TreeNode*> active(count);
+	for (auto* leaf : target.leaves) {
+		const int id = leaf->val.tensor_id;
+		if (!leaf->is_leaf() || id < 0 || static_cast<std::size_t>(id) >= count || active[id])
+			throw std::invalid_argument("loading a contraction order requires the original tensor leaves");
+		active[id] = leaf;
+	}
+	std::vector<bool> sliced(target.flat_edges.edge_weight.size(), false);
+	for (const auto& slice : compact_tree.slices) {
+		if (slice.edge < 0 || static_cast<std::size_t>(slice.edge) >= sliced.size() || sliced[slice.edge] ||
+		    slice.log_dimension < 0. ||
+		    (std::bit_cast<std::uint64_t>(slice.log_dimension) & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL)
+			throw std::invalid_argument("invalid or repeated sliced bond");
+		sliced[slice.edge] = true;
+	}
+	std::vector<std::unique_ptr<TreeNode>> nodes;
+	nodes.reserve(compact_tree.contractions.size());
+	try {
+		for (const auto [a, b] : compact_tree.contractions) {
+			if (a < 0 || b < 0 || static_cast<std::size_t>(a) >= count || static_cast<std::size_t>(b) >= count ||
+			    a == b || !active[a] || !active[b])
+				throw std::invalid_argument("contraction must use two distinct active tensor ids");
+			auto node = std::make_unique<TreeNode>();
+			node->set_children(active[a], active[b]);
+			active[a] = node.get();
+			active[b] = nullptr;
+			nodes.push_back(std::move(node));
+		}
+		// Remove sliced indices before evaluating contractions, avoiding unsliced intermediates.
+		target.slices = compact_tree.slices;
+		for (const auto& slice : compact_tree.slices) {
+			target.remove_working_edge(slice.edge);
+			apply_slice(target.leaves, target.flat_edges, slice.edge);
+		}
+		for (auto& node : nodes)
+			contract(*node, node->left_child, node->right_child, target.flat_edges);
+	} catch (...) {
+		for (auto* leaf : target.leaves)
+			leaf->parent = nullptr;
+		throw;
+	}
+	for (auto* node : active)
+		if (node)
+			target.tree = node;
+	for (auto& node : nodes)
+		node.release();
+	target.built = true;
+}
+
+template <typename LatType>
+void Tree<LatType>::fix_cost() {
+	if (!built)
+		throw std::logic_error("fix_cost requires a built Tree");
+	if (tree)
+		tree::traverse(tree, [](TreeNode* node) {
+			if (node->is_leaf()) {
+				node->val.contraction_cost = cost_domain::additive_zero();
+				node->val.hist_max_weight = node->val.this_weight;
+			} else {
+				fix_node_cost(node);
+			}
+		});
+}
 
 template <typename LatType>
 template <typename T> T Tree<LatType>::read_value(std::istream& input) {

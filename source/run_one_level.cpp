@@ -1,7 +1,5 @@
 #include "run_common.hpp"
-#include "nestopt/window/expanders/random.hpp"
-#include "nestopt/optimizers/exact.hpp"
-#include "nestopt/window/root_choosers/random.hpp"
+#include "nestopt/reference_optimizer/local.hpp"
 #include <option/option.hpp>
 #include <timer/periodic_timer.hpp>
 
@@ -27,74 +25,54 @@ OPTION::Option read_options(const char* path) {
 	return option;
 }
 
-struct OneLevelOptimizer : ct::CountedOptimizer {
-	ct::RandomRootChooser chooser;
-	ct::RandomExpander expander;
-	ct::ExactOptimizer exact;
-	std::ostream& curve;
-	std::size_t size;
-	int steps;
-	TIMER::PeriodicTimer log_timer;
-	double time_limit_s;
-	int steps_run = 0;
-	int solved_windows = 0;
-
-	OneLevelOptimizer(const OPTION::Option& option, std::ostream& output)
-	    : curve(output), size(option.get<int>("size_0")), steps(option.get<int>("step_0")),
-	      log_timer(option.get<double>("log_interval_s")), time_limit_s(option.get<double>("time_limit_s")) {
-		exact.randomness = option.get<double>("randomness");
-		exact.connected = option.get<bool>("exact_connected");
-	}
-
-	bool run(ct::Agent<>& agent, double, std::default_random_engine& rand) {
-		steps_run = 0;
-		solved_windows = 0;
-		curve << std::setprecision(17) << "step,cost_log10,weight_log10,elapsed_s\n";
-		write_curve(agent, 0, 0.);
-		const auto target_size = std::min(size, agent.view()->leaves->size());
-		if (target_size <= 2)
-			return false;
-
-		const auto start = std::chrono::steady_clock::now();
-		log_timer.start(start);
-		while (steps_run < steps) {
-			auto [window, cost] = agent.choose_sub_window(chooser, expander, target_size, rand);
-			if (agent.optimize(window, exact, cost, rand))
-				++solved_windows;
-			++steps_run;
-			const auto now = std::chrono::steady_clock::now();
-			const bool finished = steps_run == steps ||
-			    (time_limit_s > 0. && std::chrono::duration<double>(now - start).count() >= time_limit_s);
-			if (log_timer.check(now) || finished) {
-				// Exact maintains local values; repair cumulative caches only when reporting.
-				agent.fix_cost();
-				const double elapsed = std::chrono::duration<double>(
-				    std::chrono::steady_clock::now() - start).count();
-				write_curve(agent, steps_run, elapsed);
-			}
-			if (finished)
-				break;
-		}
-		return solved_windows > 0;
-	}
-
-	void write_curve(const ct::Agent<>& agent, int step, double elapsed) {
-		curve << step << ',' << ct::cost_domain::to_log(agent.tree_cost()) << ','
-		      << std::log10(agent.tree_memory()) << ',' << elapsed << '\n' << std::flush;
-	}
-};
 
 example::Result run(const OPTION::Option& option, std::ostream& curve) {
 	std::default_random_engine rand(option.get<int>("seed"));
 	ct::Agent agent;
 	auto tree = example::initialize_tree(agent, option, rand);
+	agent.work_on(*tree);
 	auto window = tree->preprocessed_window();
-	OneLevelOptimizer optimizer(option, curve);
-	agent.optimize(window, optimizer, window.window_cost(), rand);
+	ct::prepare_connected_search(agent, window, rand);
+	curve << std::setprecision(17) << "step,cost_log10,weight_log10,run,component,elapsed_s\n";
+	auto summary = example::output_file(option.get<std::string>("output_prefix") + ".restarts.tsv");
+	auto components = example::component_summary(option);
+	example::run_restarts(agent, window, option.get<int>("restarts"), summary, [&](std::size_t run) {
+		const auto start = std::chrono::steady_clock::now();
+		example::run_components(agent, window, option, run, components,
+		    [&](ct::TreeWindow<>& scope, std::size_t component, TIMER::BudgetTimer& timer) {
+			ct::LocalOptimizer optimizer;
+			optimizer.size = option.get<int>("size_0");
+			optimizer.stop = {static_cast<std::size_t>(option.get<int>("step_0")), timer.split({1.}).front().budget()};
+			optimizer.exact.randomness = option.get<double>("randomness");
+			optimizer.exact.connected = option.get<bool>("exact_connected");
+			optimizer.callbacks.output_interval_s = option.get<double>("log_interval_s");
+			std::optional<std::size_t> last_written;
+			optimizer.callbacks.output = [&](const ct::LocalProgress& p, const ct::Agent<>& current, const auto&) {
+				if (last_written == p.steps)
+					return;
+				last_written = p.steps;
+				curve << p.steps << ',' << ct::cost_domain::to_log(current.tree_cost()) << ','
+				      << std::log10(current.tree_memory()) << ',' << run << ',' << component << ','
+				      << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+				      << '\n' << std::flush;
+			};
+			if (example::use_component_exact(agent, scope)) {
+				optimizer.callbacks.output({ct::OptimizerEvent::start, 0, 0}, agent, {});
+				if (scope.leaves->size() > 2 && *optimizer.stop.max_steps != 0 && !timer.expired()) {
+					optimizer.solved_windows = example::optimize_component_exact(agent, scope, rand);
+					optimizer.steps_run = 1;
+					optimizer.callbacks.output({ct::OptimizerEvent::finish, 1, optimizer.solved_windows}, agent, {});
+				}
+			} else {
+				agent.optimize(scope, optimizer, scope.window_cost(), rand);
+			}
+			std::cerr << "completed: run=" << run << " component=" << component << " steps=" << optimizer.steps_run
+			          << " solved_windows=" << optimizer.solved_windows
+			          << " final_cost_log10=" << std::setprecision(17) << ct::cost_domain::to_log(agent.tree_cost()) << '\n';
+		});
+	});
 	tree->validate();
-	std::cerr << "completed: steps=" << optimizer.steps_run << " solved_windows=" << optimizer.solved_windows
-	          << " final_cost_log10=" << std::setprecision(17) << ct::cost_domain::to_log(agent.tree_cost()) << '\n';
-	auto compact_tree = agent.compact_tree();
+	auto compact_tree = tree->compact_tree();
 	return {std::move(tree), std::move(compact_tree)};
 }
 

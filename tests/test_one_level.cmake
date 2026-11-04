@@ -54,11 +54,16 @@ file(STRINGS "${WORK}/continued.option" defaults REGEX "^preprocess[ \t]+a[ \t]+
 if(NOT defaults)
 	message(FATAL_ERROR "one-level preprocessing default changed")
 endif()
-run_example(timed 1 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 100000\ntime_limit_s d 1e-12\nlog_interval_s d 3600\n")
+# A budget exhausted before the first update must leave the input tree unchanged.
+run_example(timed 0 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 100000\ntime_limit_s d 1e-12\nlog_interval_s d 3600\n")
 file(STRINGS "${WORK}/timed.csv" rows)
 list(LENGTH rows count)
-if(NOT count EQUAL 3)
-	message(FATAL_ERROR "time-limited run must write initial and final samples")
+if(NOT count EQUAL 2)
+	message(FATAL_ERROR "expired budget must only write the initial state")
+endif()
+file(READ "${WORK}/timed.tree" after)
+if(NOT before STREQUAL after)
+	message(FATAL_ERROR "expired budget changed the tree without an update")
 endif()
 
 # A reporting period on the final step must not produce a duplicate last row.
@@ -92,7 +97,7 @@ run_example(from_pairs 23 "mode a load\ntensor_file a ${TENSOR}\ntree_input a ${
 
 # A smaller TN uses its actual size; a completely preprocessed TN needs no updates.
 file(WRITE "${WORK}/triangle.tn" "linear scale\n3\n2\n2\n2\n3\n2 0 2\n2 0 1\n2 1 2\n")
-run_example(small 7 "mode a new\ntensor_file a ${WORK}/triangle.tn\nstep_0 i 7\npreprocess a none\n")
+run_example(small 1 "mode a new\ntensor_file a ${WORK}/triangle.tn\nstep_0 i 7\npreprocess a none\n")
 file(STRINGS "${WORK}/small.preprocess.tsv" rows)
 list(GET rows -1 last)
 if(NOT last MATCHES "^none[\t]+0[\t]+-inf[\t]+")

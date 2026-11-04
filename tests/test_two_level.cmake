@@ -56,9 +56,14 @@ file(WRITE "${WORK}/timed.option"
 	"mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\noutput_prefix a ${WORK}/timed\nstep_1 i 100000\ntime_limit_s d 1e-12\n${parameters}")
 run_example(timed)
 file(STRINGS "${WORK}/timed.csv" rows)
+list(LENGTH rows count)
 list(GET rows -1 last)
-if(NOT last MATCHES "^1,")
-	message(FATAL_ERROR "time-limited run did not stop after the first outer step")
+if(NOT count EQUAL 2 OR NOT last MATCHES "^0,")
+	message(FATAL_ERROR "expired budget did not stop before the first outer step")
+endif()
+file(READ "${WORK}/timed.tree" after)
+if(NOT before STREQUAL after)
+	message(FATAL_ERROR "expired budget changed the tree without an update")
 endif()
 
 file(WRITE "${WORK}/from_tree.option"

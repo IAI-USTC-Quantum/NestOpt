@@ -1,0 +1,58 @@
+#ifndef NESTOPT_REFERENCE_OPTIMIZER_LOCAL_HPP
+#define NESTOPT_REFERENCE_OPTIMIZER_LOCAL_HPP
+
+#include "nestopt/reference_optimizer/control.hpp"
+#include "nestopt/optimizers/exact.hpp"
+#include "nestopt/window/expanders/random.hpp"
+#include "nestopt/window/root_choosers/random.hpp"
+
+namespace nestopt {
+
+struct LocalProgress {
+	OptimizerEvent event;
+	std::size_t steps;
+	std::size_t solved_windows;
+};
+
+template <typename LatType = TensorNetwork, typename Chooser = RandomRootChooser,
+          typename Expander = RandomExpander>
+struct LocalOptimizer : CountedOptimizer {
+	std::size_t size = 16;
+	StopCondition stop{10000, {}};
+	Chooser chooser;
+	Expander expander;
+	ExactOptimizer exact;
+	OptimizerIdentifier identifier;
+	OptimizerCallbacks<LocalProgress, LatType> callbacks;
+	std::size_t steps_run = 0, solved_windows = 0;
+
+	explicit LocalOptimizer(Chooser root_chooser = {}, Expander window_expander = {})
+	    : chooser(std::move(root_chooser)), expander(std::move(window_expander)) {}
+
+	bool run(Agent<LatType>& agent, double, std::default_random_engine& rand) {
+		if (size < 3)
+			throw std::invalid_argument("local window size must be at least 3");
+		auto timer = stop.start();
+		detail::CallbackClock clock;
+		steps_run = solved_windows = 0;
+		clock.report(callbacks, {OptimizerEvent::start, 0, 0}, agent, identifier, true);
+		const auto target = std::min(size, agent.view()->leaves->size());
+		while (target > 2 && !stop.reached(steps_run, timer)) {
+			if (agent.available_nodes(target).empty())
+				break;
+			auto [window, cost] = agent.choose_sub_window(chooser, expander, target, rand);
+			solved_windows += agent.optimize(window, exact, cost, rand);
+			++steps_run;
+			if (!stop.reached(steps_run, timer))
+				clock.report(callbacks, {OptimizerEvent::update, steps_run, solved_windows}, agent, identifier);
+		}
+		// Repair inside this count layer even when no output or saving is enabled.
+		agent.fix_cost(true);
+		clock.report(callbacks, {OptimizerEvent::finish, steps_run, solved_windows}, agent, identifier, true);
+		return solved_windows != 0;
+	}
+};
+
+} // namespace nestopt
+
+#endif

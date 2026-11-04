@@ -210,6 +210,7 @@ template <typename Preprocessor> void test_slices(Preprocessor pre, unsigned see
 	auto global = tree.global_window();
 	ct::ExactOptimizer exact;
 	exact.connected = false;
+	tree.agent.set_connected_nodes_only(false);
 	tree.agent.optimize(global, exact, window_cost(global), rand);
 	for (auto* node : nodes)
 		for (const auto& sliced : tree.slices)
@@ -231,7 +232,7 @@ void test_singleton_slice() {
 	near(tree.agent.tree_memory(), 1.);
 	std::unique_ptr<ct::Tree<decltype(lat)>> loaded;
 	ct::Agent<decltype(lat)> loader;
-	loaded = loader.load_tree(*saved);
+	loaded = load_tree(loader, *saved);
 	require(loaded->built && loaded->slices.empty() && loaded->tree->val.flat_inds.size() == 1 && loaded->working_lat.edges.size() == 1,
 	        "snapshot must restore a legacy-key singleton and its dangling edge");
 	const auto again = loader.slice();
