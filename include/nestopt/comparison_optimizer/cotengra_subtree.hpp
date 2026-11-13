@@ -58,9 +58,6 @@ struct CotengraSubtreeOptimizer : CountedOptimizer {
 		auto timer = stop.start();
 		detail::CallbackClock clock;
 		auto& window = *agent.view();
-		for (auto* node : *window.internal_nodes)
-			if (!agent.window_root_allowed(node))
-				throw std::invalid_argument("Cotengra subtree comparison requires connected intermediate subtrees; use a connected component window");
 		agent.fix_cost(true);
 		bind_identities(window);
 		stats = {};
@@ -91,7 +88,7 @@ struct CotengraSubtreeOptimizer : CountedOptimizer {
 			candidates.clear();
 			weights.clear();
 			if (descending) {
-				if (window.root->val.leaf_num > 1 && agent.window_root_allowed(window.root))
+				if (window.root->val.leaf_num > 1)
 					candidates.push_back(window.root);
 				return;
 			}
@@ -158,7 +155,7 @@ struct CotengraSubtreeOptimizer : CountedOptimizer {
 				if (root->val.leaf_num > options.size) {
 					const auto [left, right] = ordered_children(root);
 					for (auto* child : {left, right})
-						if (child->val.leaf_num >= 2 && agent.window_root_allowed(child))
+						if (child->val.leaf_num >= 2)
 							candidates.push_back(child);
 				}
 				if (candidates.empty() && modified) {

@@ -12,6 +12,7 @@ struct LocalProgress {
 	OptimizerEvent event;
 	std::size_t steps;
 	std::size_t solved_windows;
+	bool accepted = false;
 };
 
 template <typename LatType = TensorNetwork, typename Chooser = RandomRootChooser,
@@ -32,23 +33,28 @@ struct LocalOptimizer : CountedOptimizer {
 	bool run(Agent<LatType>& agent, double, std::default_random_engine& rand) {
 		if (size < 3)
 			throw std::invalid_argument("local window size must be at least 3");
+		agent.validate_connected(exact.connected);
+		agent.view()->connected = agent.view()->connected && exact.connected;
 		auto timer = stop.start();
 		detail::CallbackClock clock;
 		steps_run = solved_windows = 0;
+		bool accepted = false;
 		clock.report(callbacks, {OptimizerEvent::start, 0, 0}, agent, identifier, true);
 		const auto target = std::min(size, agent.view()->leaves->size());
 		while (target > 2 && !stop.reached(steps_run, timer)) {
 			if (agent.available_nodes(target).empty())
 				break;
 			auto [window, cost] = agent.choose_sub_window(chooser, expander, target, rand);
-			solved_windows += agent.optimize(window, exact, cost, rand);
+			accepted = agent.optimize(window, exact, cost, rand);
+			solved_windows += accepted;
 			++steps_run;
 			if (!stop.reached(steps_run, timer))
-				clock.report(callbacks, {OptimizerEvent::update, steps_run, solved_windows}, agent, identifier);
+				clock.report(callbacks, {OptimizerEvent::update, steps_run, solved_windows, accepted}, agent, identifier);
 		}
+		agent.finish_connected_output();
 		// Repair inside this count layer even when no output or saving is enabled.
 		agent.fix_cost(true);
-		clock.report(callbacks, {OptimizerEvent::finish, steps_run, solved_windows}, agent, identifier, true);
+		clock.report(callbacks, {OptimizerEvent::finish, steps_run, solved_windows, accepted}, agent, identifier, true);
 		return solved_windows != 0;
 	}
 };

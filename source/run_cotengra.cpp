@@ -66,8 +66,8 @@ OPTION::Option read_options(const char* path) {
 	if (method == "sa") {
 		if (option.get<int>("sa_tsteps") < 1 || option.get<int>("sa_numiter") < 1)
 			throw std::invalid_argument("sa_tsteps and sa_numiter must be positive");
-		if (option.get<bool>("connected_nodes_only"))
-			throw std::invalid_argument("Cotengra SA requires connected_nodes_only l 0");
+		if (option.get<bool>("require_connected_output"))
+			throw std::invalid_argument("Cotengra SA requires require_connected_output l 0");
 	} else {
 		if (option.get<int>("forest_num_trees") < 1 || option.get<int>("forest_num_restarts") < 1 ||
 		    option.get<int>("subtree_size") < 2 || option.get<int>("subtree_maxiter") < 1)
@@ -83,6 +83,7 @@ example::Result run(const OPTION::Option& option) {
 	auto tree = example::initialize_tree(agent, option, rand);
 	agent.work_on(*tree);
 	auto window = tree->preprocessed_window();
+	ct::prepare_connected_search(agent, window, rand);
 	const auto prefix = option.get<std::string>("output_prefix");
 	const auto method = option.get<std::string>("algorithm");
 	auto curve = example::output_file(prefix + ".csv");

@@ -23,8 +23,10 @@ size_0               i 16
 step_0               i 10000
 randomness           d 0.01
 exact_connected      l 1
-connected_nodes_only l 1
+require_connected_output l 1
 
 # Reporting and stopping. A zero time limit means run all steps.
-log_interval_s       d 0.1
+# Zero logs every update. Checkpoints keep both current and best trees.
+log_interval_s       d 0
+save_interval_steps  i 10000
 time_limit_s         d 0

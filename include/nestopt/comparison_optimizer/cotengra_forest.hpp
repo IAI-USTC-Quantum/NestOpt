@@ -86,8 +86,8 @@ struct CotengraForestOptimizer : CountedOptimizer {
 					candidate = std::make_unique<Candidate>(source, optimizer, seed, agent.component_scoped() ? component : nullptr);
 				}
 				auto& current = *candidate;
-				if (current.agent.connected_nodes_only() != agent.connected_nodes_only())
-					current.agent.set_connected_nodes_only(agent.connected_nodes_only());
+				if (current.agent.require_connected_output() != agent.require_connected_output())
+					current.agent.set_require_connected_output(agent.require_connected_output());
 				current.identifier = identifier;
 				current.identifier.push_back({generation, i});
 				current.optimizer.identifier = current.identifier;

@@ -210,7 +210,7 @@ template <typename Preprocessor> void test_slices(Preprocessor pre, unsigned see
 	auto global = tree.global_window();
 	ct::ExactOptimizer exact;
 	exact.connected = false;
-	tree.agent.set_connected_nodes_only(false);
+	tree.agent.set_require_connected_output(false);
 	tree.agent.optimize(global, exact, window_cost(global), rand);
 	for (auto* node : nodes)
 		for (const auto& sliced : tree.slices)

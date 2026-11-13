@@ -50,6 +50,7 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 
 		Tree<LatType>* owner_;
 		TreeNode* root_;
+		bool connected_;
 		std::vector<std::pair<TreeNode*, TreeNode>> nodes_;
 		Backup() = default;
 
@@ -65,13 +66,19 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 	// Reusable node pool; nested edits may change its traversal order.
 	std::shared_ptr<std::vector<TreeNode*>> internal_nodes;
 	FlatEdges& flat_edges;
+	// Every contraction above this window's opaque frontier is connected.
+	bool connected = true;
+	// Active caller only; restored when Agent::optimize returns.
+	TreeWindow* parent = nullptr;
 
 	TreeWindow(Tree<LatType>& tree, TreeNode* root, std::vector<TreeNode*> leaves)
 	    : root(root), leaves(std::make_shared<std::vector<TreeNode*>>(std::move(leaves))),
 	      internal_nodes(std::make_shared<std::vector<TreeNode*>>()),
 	      flat_edges(tree.flat_edges), owner_(tree) {
-		visit_window_internal_nodes(root, *this->leaves,
-		                                  [&](auto* node) { internal_nodes->push_back(node); });
+		visit_window_internal_nodes(root, *this->leaves, [&](auto* node) {
+			internal_nodes->push_back(node);
+			connected = connected && share_index(node->left_child->val, node->right_child->val, flat_edges);
+		});
 	}
 
 	// The whole tree down to the original tensor nodes.
@@ -82,12 +89,12 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 	TreeWindow(const TreeWindow& other)
 	    : root(other.root), leaves(std::make_shared<std::vector<TreeNode*>>(*other.leaves)),
 	      internal_nodes(std::make_shared<std::vector<TreeNode*>>(*other.internal_nodes)),
-	      flat_edges(other.flat_edges), owner_(other.owner_),
+	      flat_edges(other.flat_edges), connected(other.connected), owner_(other.owner_),
 	      last_sub_window_size_(other.last_sub_window_size_), available_nodes_(other.available_nodes_),
 	      available_index_(other.available_index_), minimum_sub_window_size_(other.minimum_sub_window_size_) {}
 	TreeWindow(TreeWindow&& other) noexcept
 	    : root(other.root), leaves(std::move(other.leaves)), internal_nodes(std::move(other.internal_nodes)),
-	      flat_edges(other.flat_edges), owner_(other.owner_),
+	      flat_edges(other.flat_edges), connected(other.connected), owner_(other.owner_),
 	      last_sub_window_size_(std::exchange(other.last_sub_window_size_, 0)),
 	      available_nodes_(std::move(other.available_nodes_)), available_index_(std::move(other.available_index_)),
 	      minimum_sub_window_size_(other.minimum_sub_window_size_) {}
@@ -123,10 +130,10 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 
   private:
 	// The expander supplies a complete window; do not traverse it again here.
-	TreeWindow(Tree<LatType>& tree, WindowExpansion expansion, TreeNode* root)
+	TreeWindow(Tree<LatType>& tree, WindowExpansion expansion, TreeNode* root, bool connected)
 	    : root(root), leaves(std::move(expansion.leaves)),
 	      internal_nodes(std::move(expansion.internal_nodes)),
-	      flat_edges(tree.flat_edges), owner_(tree) {}
+	      flat_edges(tree.flat_edges), connected(connected), owner_(tree) {}
 
 	Tree<LatType>& owner_;
 	std::size_t last_sub_window_size_ = 0;

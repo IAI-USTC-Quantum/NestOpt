@@ -265,6 +265,7 @@ void test_agent_integration() {
 		}
 	}
 	TestTree tree(tn);
+	tree.agent.set_require_connected_output(false);
 	tree.agent.build_tree(ct::NonPreprocess{}, builder, batched, 8);
 	require(tree.agent.tree_cost() == best && tree.agent.compact_tree().contractions == best_path && manual == batched,
 	        "build_trials did not retain the best of the same individual builds");

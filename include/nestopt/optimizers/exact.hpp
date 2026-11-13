@@ -39,6 +39,7 @@ class ExactOptimizer {
 #ifndef NDEBUG
 		agent.validate();
 #endif
+		window.connected = window.connected && connected;
 		// There is no alternative topology for one or two frontier leaves.
 		if (count <= 2) {
 			if (count == 2)

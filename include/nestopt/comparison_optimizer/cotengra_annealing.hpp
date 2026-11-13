@@ -3,7 +3,9 @@
 
 // Adapted from Cotengra 0.8.3 (Apache-2.0). See NOTICE and LICENSE.cotengra.
 
-#include "nestopt/optimizers/rotation3.hpp"
+#include "nestopt/kernels/rotation3.hpp"
+#include "nestopt/reference_optimizer/control.hpp"
+#include "nestopt/reference_optimizer/control.hpp"
 
 #include <numbers>
 #include <tuple>
@@ -58,11 +60,12 @@ struct CotengraAnnealingOptimizer : CountedOptimizer {
 
 	bool run(Agent<LatType>& agent, double, std::default_random_engine& rand) {
 		schedule.validate();
-		if (agent.connected_nodes_only())
-			throw std::invalid_argument("Cotengra SA permits outer products; set connected_nodes_only=false");
+		if (agent.require_connected_output())
+			throw std::invalid_argument("Cotengra SA permits outer products; set require_connected_output=false");
 		auto timer = stop.start();
 		detail::CallbackClock clock;
 		auto& window = *agent.view();
+		window.connected = false;
 		agent.fix_cost(true);
 		result = {};
 		result.initial_cost = result.final_cost = result.best_cost = window.root->val.contraction_cost;
@@ -99,7 +102,6 @@ struct CotengraAnnealingOptimizer : CountedOptimizer {
 					++result.stats.proposed;
 					if (accepted) {
 						apply_three_subtree_rotation(proposal, window.root);
-						agent.invalidate_connectivity(lower);
 						agent.clear_available_nodes();
 						++result.stats.accepted;
 						result.stats.uphill_accepted += delta > 0.;

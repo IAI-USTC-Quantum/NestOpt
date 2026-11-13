@@ -30,6 +30,7 @@ void test_restarts(int restarts) {
 	network.bond_dimensions = {2, 16};
 	network.node_indices = {{0}, {0, 1}, {1}};
 	TestTree<ct::TensorNetwork> tree(network);
+	tree.agent.set_require_connected_output(false);
 	std::default_random_engine rand(4);
 	tree.agent.build_tree(ct::NonPreprocess{}, ct::PathBuilder<int>({0, 1, 2}), rand);
 	auto window = tree.global_window();

@@ -8,7 +8,7 @@
 #include "nestopt/reference_optimizer/nested.hpp"
 #include "nestopt/reference_optimizer/annealing.hpp"
 #include "nestopt/optimizers/ordered.hpp"
-#include "nestopt/optimizers/rotation3.hpp"
+#include "nestopt/kernels/rotation3.hpp"
 #include "nestopt/window/root_choosers/random.hpp"
 #include "nestopt/window/expanders/random.hpp"
 #include "nestopt/builders/path.hpp"
@@ -377,6 +377,39 @@ void test_candidate_ownership() {
 	            tree.agent.compact_tree().contractions == original, "forest changed the prototype, input or seeding protocol");
 }
 
+void test_control_shortcuts() {
+	ct::StopCondition stop{3, {}};
+	const auto timer = stop.start();
+	require(!stop.reached(2, timer) && stop.reached(3, timer), "step-only stopping changed");
+	require(stop.reached(0, TIMER::BudgetTimer(0.)), "explicit timer budget was ignored");
+
+	ct::Agent<> agent;
+	ct::detail::CallbackClock clock;
+	ct::OptimizerCallbacks<int, ct::TensorNetwork> callbacks;
+	std::size_t prepared = 0, outputs = 0, saves = 0;
+	const auto progress = [&] { ++prepared; return 7; };
+	clock.report_lazy(callbacks, progress, agent, {}, true);
+	require(prepared == 0, "empty callbacks prepared progress");
+	callbacks.save = [&](int value, const auto&, const auto&) {
+		require(value == 7, "save callback received incorrect progress");
+		++saves;
+	};
+	callbacks.save_interval_s = 3600.;
+	clock.report_lazy(callbacks, progress, agent, {}, true, false);
+	require(prepared == 0 && saves == 0, "disabled save callback was invoked");
+	clock.report_lazy(callbacks, progress, agent, {}, true);
+	require(prepared == 1 && saves == 1, "forced save-only callback was skipped");
+	clock.report_lazy(callbacks, progress, agent, {});
+	require(prepared == 1 && saves == 1, "save interval was ignored");
+	callbacks.output = [&](int, const auto&, const auto&) { ++outputs; };
+	clock.report_lazy(callbacks, progress, agent, {}, false, false);
+	require(prepared == 2 && outputs == 1 && saves == 1, "disabling save also disabled output");
+	clock.report_lazy(callbacks, progress, agent, {}, true, false, ct::detail::CallbackCostRepair::window, false);
+	require(prepared == 2, "disabled step gates still prepared progress");
+	clock.report_lazy(callbacks, progress, agent, {}, true, true, ct::detail::CallbackCostRepair::window, false);
+	require(prepared == 3 && saves == 2 && outputs == 1, "disabling output also disabled saving");
+}
+
 struct TimedProbeOptimizer : ct::CountedOptimizer {
 	ct::StopCondition stop{3, {}};
 	std::size_t steps = 0;
@@ -466,7 +499,7 @@ template <typename Optimizer> void exercise_generic_optimizer(const Optimizer& o
 		TestTree<ct::TensorNetwork> tree(network(7));
 		build(tree, 7);
 		const auto slice = tree.agent.slice();
-		tree.agent.set_connected_nodes_only(false);
+		tree.agent.set_require_connected_output(false);
 		auto window = tree.global_window();
 		const auto leaves = *window.leaves;
 		const std::set<ct::TreeNode*> nodes(window.internal_nodes->begin(), window.internal_nodes->end());
@@ -581,10 +614,10 @@ struct LocalBatchOptimizer : ct::CountedOptimizer {
 };
 
 void test_generic_optimizers() {
-	ct::Rotation3Optimizer sa;
-	sa.temperature = 1.;
+	ct::AnnealingOptimizer sa;
+	sa.schedule.initial_temperature = sa.schedule.final_temperature = 1.;
 	sa.stop.max_steps = 100;
-	sa.connected = false;
+	sa.schedule.connected = false;
 	exercise_generic_optimizer(sa);
 	ct::OrderedOptimizer ordered;
 	ordered.connected = false;
@@ -669,7 +702,7 @@ void test_reference_callbacks() {
 		check_values(current.tree().tree, current.tree().flat_edges);
 	};
 	tree.agent.optimize(window, nested, window.window_cost(), rand);
-	require(nested.steps_run == 3 && trials == nested.attempts && nested.inner.steps_run == 4,
+	require(nested.steps_run == 3 && trials == 3 && trials == nested.attempts && nested.inner.steps_run == 4,
 	        "NLO did not preserve independent outer and inner step limits");
 	tree.validate();
 }
@@ -705,12 +738,13 @@ void test_sa_owned_stop() {
 		TestTree<ct::TensorNetwork> tree(network(7));
 		build(tree, 7);
 		auto window = tree.global_window();
-		ct::Rotation3Optimizer sa;
+		ct::AnnealingOptimizer sa;
+		sa.schedule.final_temperature = sa.schedule.initial_temperature;
 		sa.stop = timed ? ct::StopCondition{{}, 0.03} : ct::StopCondition{20, {}};
 		std::size_t completed = 0, saves = 0;
 		sa.callbacks.output = [&](const auto& p, const auto& current, const auto& id) {
 			require(id.size() == 1 && id[0] == ct::ForestPosition{0, 0}, "SA lost its forest identifier");
-			require(p.temperature == sa.temperature, "single-temperature SA cooled internally");
+			require(p.temperature == sa.schedule.initial_temperature, "single-temperature SA cooled internally");
 			if (p.event == ct::OptimizerEvent::finish) {
 				++completed;
 				require(timed ? p.step > 0 : p.step == 20, "SA did not own its stop condition");
@@ -737,42 +771,35 @@ void test_sa_owned_stop() {
 }
 
 void test_complete_annealing() {
-	for (auto mode : {ct::AnnealingMode::fixed_temperature_count, ct::AnnealingMode::fixed_steps_per_temperature}) {
-		TestTree<ct::TensorNetwork> tree(network(7));
-		build(tree, 7);
-		auto window = tree.global_window();
-		ct::AnnealingOptimizer annealing;
-		annealing.schedule.mode = mode;
-		annealing.schedule.temperature_steps = 3;
-		annealing.schedule.updates_per_temperature = 7;
-		annealing.stop = {{}, 0.03};
-		std::size_t temperatures = 0, completed = 0, saves = 0;
-		annealing.callbacks.output = [&](const auto& p, const auto& current, const auto& id) {
-			require(id.size() == 1 && id[0] == ct::ForestPosition{0, 0}, "complete annealing lost its forest identifier");
-			if (p.temperature_finished) {
-				++temperatures;
-				if (mode == ct::AnnealingMode::fixed_steps_per_temperature)
-					require(p.update.step <= 7, "annealing exceeded its per-temperature step cap");
-			}
-			if (p.event == ct::OptimizerEvent::finish) {
-				++completed;
-				require(current.tree_cost() == p.best_cost, "annealing did not restore its global best");
-			}
-			check_values(current.tree().tree, current.tree().flat_edges);
-		};
-		annealing.callbacks.save_interval_s = 60.;
-		annealing.callbacks.save = [&](const auto&, const auto&, const auto&) { ++saves; };
-		ct::ForestOptimizer forest(annealing);
-		forest.stop = {{}, 0.01};
-		std::default_random_engine rand(33);
-		tree.agent.optimize(window, forest, window.window_cost(), rand);
-		require(forest.result.batches == 1 && completed == 1 && saves == 2,
-		        "forest interrupted a schedule or annealing ignored its save interval");
-		require(mode == ct::AnnealingMode::fixed_temperature_count ? temperatures == 3 : temperatures > 3,
-		        "complete annealing did not implement both modes");
-		require(forest.optimizer.stop.time_limit_s == 0.03, "forest changed the annealing optimizer's budget");
-		tree.validate();
-	}
+	TestTree<ct::TensorNetwork> tree(network(7));
+	build(tree, 7);
+	auto window = tree.global_window();
+	ct::AnnealingOptimizer annealing;
+	annealing.stop.max_steps = 123;
+	annealing.best_policy = ct::AnnealingBestPolicy::restore;
+	annealing.schedule.cooling_factor = std::pow(annealing.schedule.final_temperature / annealing.schedule.initial_temperature, 1. / 122.);
+	std::size_t attempts = 0, completed = 0, saves = 0;
+	annealing.callbacks.output = [&](const auto& p, const auto& current, const auto& id) {
+		require(id.size() == 1 && id[0] == ct::ForestPosition{0, 0}, "complete annealing lost its forest identifier");
+		if (p.event == ct::OptimizerEvent::update)
+			require(p.step == ++attempts, "forest child skipped a rotation attempt");
+		if (p.event == ct::OptimizerEvent::finish) {
+			++completed;
+			require(current.tree_cost() == p.best_cost && p.temperature == annealing.schedule.final_temperature,
+			        "annealing did not finish cooling or restore its best");
+		}
+		check_values(current.tree().tree, current.tree().flat_edges);
+	};
+	annealing.callbacks.save_interval_s = 60.;
+	annealing.callbacks.save = [&](const auto&, const auto&, const auto&) { ++saves; };
+	ct::ForestOptimizer forest(annealing);
+	forest.stop = {1, {}};
+	std::default_random_engine rand(33);
+	tree.agent.optimize(window, forest, window.window_cost(), rand);
+	require(forest.result.batches == 1 && completed == 1 && saves == 2 && attempts == 123,
+	        "forest interrupted the child schedule or annealing ignored its save interval");
+	require(forest.optimizer.stop.max_steps == 123, "forest changed the annealing optimizer's budget");
+	tree.validate();
 }
 
 template <typename Action> void invalid(Action action) {
@@ -808,6 +835,7 @@ int main() {
 		test_stop_and_noop();
 		test_nested();
 		test_candidate_ownership();
+		test_control_shortcuts();
 		test_atomic_stopping();
 		test_local_timeout();
 		test_generic_optimizers();

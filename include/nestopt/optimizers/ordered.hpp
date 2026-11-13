@@ -33,6 +33,7 @@ class OrderedOptimizer {
 #ifndef NDEBUG
 		agent.validate();
 #endif
+		window.connected = window.connected && connected;
 		if (count == 1)
 			return true;
 

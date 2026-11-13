@@ -52,7 +52,7 @@ inline OPTION::Option read_options(const char* path, const OPTION::Option& progr
 	    {"mode", std::string("new")}, {"tensor_file", std::string("tn/peps12_12.txt")},
 	    {"snapshot_input", std::string("result.snapshot")}, {"output_prefix", std::string("result")},
 	    {"tree_input", std::string("result.tree")}, {"seed", 4}, {"restarts", 0},
-	    {"connected_nodes_only", true}, {"time_limit_s", 0.}, {"component_floor_fraction", 0.1},
+	    {"require_connected_output", true}, {"time_limit_s", 0.}, {"component_floor_fraction", 0.1},
 	    {"builder", std::string("random")}, {"build_trials", 1},
 	    {"greedy_costmod", greedy.costmod}, {"greedy_temperature", greedy.temperature},
 	    {"max_cluster_size", rcc.max_cluster_size}, {"cluster_beta", rcc.cluster_beta},
@@ -76,10 +76,6 @@ inline OPTION::Option read_options(const char* path, const OPTION::Option& progr
 	for (const auto& [key, value] : defaults)
 		if (!option.contains(key))
 			option.set(key, value);
-	if (!option.get<bool>("connected_nodes_only"))
-		for (const auto* key : {"exact_connected", "sa_connected", "forest_connected"})
-			if (option.contains(key) && option.get<bool>(key))
-				throw std::invalid_argument(std::string("connected_nodes_only=false requires ") + key + "=false");
 	const auto& mode = option.get<std::string>("mode");
 	if (mode != "new" && mode != "load" && mode != "resume")
 		throw std::invalid_argument("mode must be new, load or resume");
@@ -139,7 +135,7 @@ inline void build_initial_tree(nestopt::Agent<>& agent, const OPTION::Option& op
 
 inline std::unique_ptr<nestopt::Tree<>> initialize_tree(
     nestopt::Agent<>& agent, const OPTION::Option& option, std::default_random_engine& rand) {
-	agent.set_connected_nodes_only(option.get<bool>("connected_nodes_only"));
+	agent.set_require_connected_output(option.get<bool>("require_connected_output"));
 	const auto& mode = option.get<std::string>("mode");
 	if (mode == "resume") {
 		std::ifstream input(option.get<std::string>("snapshot_input"));
@@ -167,10 +163,11 @@ inline std::unique_ptr<nestopt::Tree<>> initialize_tree(
 	return tree;
 }
 
-inline std::ofstream output_file(const std::filesystem::path& path) {
+inline std::ofstream output_file(const std::filesystem::path& path,
+                                std::ios::openmode mode = std::ios::out) {
 	if (path.has_parent_path())
 		std::filesystem::create_directories(path.parent_path());
-	std::ofstream output(path);
+	std::ofstream output(path, mode);
 	if (!output)
 		throw std::runtime_error("cannot open output file: " + path.string());
 	output.exceptions(std::ios::badbit | std::ios::failbit);
@@ -180,7 +177,7 @@ inline std::ofstream output_file(const std::filesystem::path& path) {
 inline constexpr std::size_t component_exact_size = 16;
 
 inline bool use_component_exact(const nestopt::Agent<>& agent, const nestopt::TreeWindow<>& window) {
-	return agent.connected_nodes_only() && window.leaves->size() <= component_exact_size;
+	return agent.require_connected_output() && window.leaves->size() <= component_exact_size;
 }
 
 inline bool optimize_component_exact(nestopt::Agent<>& agent, nestopt::TreeWindow<>& window,
@@ -205,7 +202,7 @@ void run_components(nestopt::Agent<>& agent, nestopt::TreeWindow<>& whole,
                     const OPTION::Option& option, std::size_t run, std::ostream& summary,
                     Search&& search) {
 	auto& tree = agent.tree();
-	const bool separated = agent.connected_nodes_only();
+	const bool separated = agent.require_connected_output();
 	std::vector<nestopt::TreeWindow<>> windows;
 	if (separated)
 		windows = tree.component_windows();
@@ -229,6 +226,7 @@ void run_components(nestopt::Agent<>& agent, nestopt::TreeWindow<>& whole,
 			auto& timer = timers[i];
 			timer.start();
 			search(window, i, timer);
+			whole.connected = whole.connected && window.connected;
 			agent.fix_ancestors(window);
 			agent.validate_connected_tree();
 			summary << std::setprecision(17) << run << '\t' << i << '\t' << window.leaves->size() << '\t'
@@ -302,7 +300,8 @@ struct Result {
 	nestopt::CompactTree compact_tree;
 };
 
-inline void write_result(const OPTION::Option& option, const Result& result) {
+inline void write_result(const OPTION::Option& option, const Result& result,
+                         const char* curve_extension = ".csv") {
 	const auto prefix = option.get<std::string>("output_prefix");
 	auto snapshot = output_file(prefix + ".snapshot");
 	result.tree->write(snapshot);
@@ -344,7 +343,7 @@ inline void write_result(const OPTION::Option& option, const Result& result) {
 		std::cerr << "-inf log10_fraction=-inf";
 	std::cerr << '\n';
 	std::cout << "snapshot: " << prefix << ".snapshot\ntree: " << prefix << ".tree\n"
-	          << "curve: " << prefix << ".csv\noptions: " << prefix << ".option\n"
+	          << "curve: " << prefix << curve_extension << "\noptions: " << prefix << ".option\n"
 	          << "preprocessing: " << prefix << ".preprocess.tsv\n"
 	          << "restarts: " << prefix << ".restarts.tsv\n";
 }

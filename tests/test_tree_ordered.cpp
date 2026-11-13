@@ -166,6 +166,7 @@ void test_ordered_minimum() {
 				std::default_random_engine rand(seed);
 				TestTree tree(make_lat(size));
 				tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>(names(size)), rand);
+				tree.agent.set_require_connected_output(connected);
 				auto window = tree.global_window();
 				initialize_counts(window);
 				std::reverse(window.internal_nodes->begin(), window.internal_nodes->end());
@@ -276,6 +277,7 @@ void test_disconnected_and_singleton() {
 	ct::OrderedOptimizer ordered;
 	for (int size : {2, 5}) {
 		TestTree tree(make_lat(size, true));
+		tree.agent.set_require_connected_output(false);
 		tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>(names(size)), rand);
 		auto window = tree.global_window();
 		initialize_counts(window);
@@ -283,7 +285,10 @@ void test_disconnected_and_singleton() {
 		for (auto* node : *window.internal_nodes)
 			saved.push_back(*node);
 		ordered.connected = true;
-		require(!tree.agent.optimize(window, ordered, window_cost(window), rand), "disconnected window should fail");
+		bool rejected = false;
+		try { tree.agent.optimize(window, ordered, window_cost(window), rand); }
+		catch (const std::invalid_argument&) { rejected = true; }
+		require(rejected, "connected Ordered must reject a false window tag");
 		for (std::size_t i = 0; i < saved.size(); ++i) {
 			auto* node = (*window.internal_nodes)[i];
 			require(node->parent == saved[i].parent && node->left_child == saved[i].left_child &&
@@ -291,6 +296,7 @@ void test_disconnected_and_singleton() {
 			        "failed ordered optimization changed the tree");
 		}
 		ordered.connected = false;
+		tree.agent.set_require_connected_output(false);
 		require(tree.agent.optimize(window, ordered, window_cost(window), rand), "unrestricted window should succeed");
 		check_local_values(window);
 		operations(window).fix_cost();
@@ -301,6 +307,7 @@ void test_disconnected_and_singleton() {
 	auto window = tree.global_window();
 	const auto before = window.root->val;
 	const auto rng = rand;
+	ordered.connected = true;
 	require(tree.agent.optimize(window, ordered, window_cost(window), rand), "singleton should succeed");
 	require(same_value(window.root->val, before) && rand == rng, "singleton must be unchanged");
 }

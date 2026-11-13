@@ -1,4 +1,5 @@
 file(MAKE_DIRECTORY "${WORK}")
+include("${CMAKE_CURRENT_LIST_DIR}/decode_history.cmake")
 
 function(run_example name expected_steps options)
 	file(WRITE "${WORK}/${name}.option"
@@ -9,7 +10,8 @@ function(run_example name expected_steps options)
 	if(NOT result EQUAL 0)
 		message(FATAL_ERROR "${name} failed: ${result}\n${output}\n${error}")
 	endif()
-	foreach(extension IN ITEMS snapshot tree csv option preprocess.tsv)
+	decode_history("${WORK}/${name}")
+	foreach(extension IN ITEMS snapshot tree bin option preprocess.tsv)
 		if(NOT EXISTS "${WORK}/${name}.${extension}")
 			message(FATAL_ERROR "missing ${name}.${extension}")
 		endif()
@@ -21,20 +23,19 @@ function(run_example name expected_steps options)
 	endif()
 endfunction()
 
-# Even when no reporting period elapses, the final step must be written once.
-run_example(fresh 47 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 47\npreprocess a aggressive\nlog_interval_s d 3600\n")
+# Binary history retains every step so best_step always points to a saved row.
+run_example(fresh 47 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 47\npreprocess a aggressive\n")
 file(STRINGS "${WORK}/fresh.csv" rows)
 list(LENGTH rows count)
-if(NOT count EQUAL 3)
-	message(FATAL_ERROR "expected header and steps 0, 47")
+if(NOT count EQUAL 49)
+	message(FATAL_ERROR "expected header and every step from 0 to 47")
 endif()
-set(index 1)
-foreach(step IN ITEMS 0 47)
+foreach(step RANGE 0 47)
+	math(EXPR index "${step} + 1")
 	list(GET rows ${index} row)
 	if(NOT row MATCHES "^${step},")
 		message(FATAL_ERROR "missing curve sample at step ${step}")
 	endif()
-	math(EXPR index "${index} + 1")
 endforeach()
 
 # Resume must work without the original TN and preserve the final cumulative caches.
@@ -55,7 +56,7 @@ if(NOT defaults)
 	message(FATAL_ERROR "one-level preprocessing default changed")
 endif()
 # A budget exhausted before the first update must leave the input tree unchanged.
-run_example(timed 0 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 100000\ntime_limit_s d 1e-12\nlog_interval_s d 3600\n")
+run_example(timed 0 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 100000\ntime_limit_s d 1e-12\n")
 file(STRINGS "${WORK}/timed.csv" rows)
 list(LENGTH rows count)
 if(NOT count EQUAL 2)
@@ -67,7 +68,7 @@ if(NOT before STREQUAL after)
 endif()
 
 # A reporting period on the final step must not produce a duplicate last row.
-run_example(every_step 7 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 7\nlog_interval_s d 1e-12\n")
+run_example(every_step 7 "mode a resume\nsnapshot_input a ${WORK}/fresh.snapshot\nstep_0 i 7\nlog_interval_s d 0\n")
 file(STRINGS "${WORK}/every_step.csv" rows)
 list(LENGTH rows count)
 if(NOT count EQUAL 9)
@@ -106,7 +107,7 @@ endif()
 run_example(bounded 0 "mode a new\ntensor_file a ${WORK}/triangle.tn\nstep_0 i 7\npreprocess a bounded\n")
 file(STRINGS "${WORK}/bounded.preprocess.tsv" rows)
 list(GET rows -1 last)
-if(NOT last MATCHES "^bounded[\t]+1[\t]+")
+if(NOT last MATCHES "^bounded[\t]+2[\t]+")
 	message(FATAL_ERROR "bounded preprocessing summary is incorrect: ${last}")
 endif()
 file(WRITE "${WORK}/pair.tn" "linear scale\n1\n2\n2\n1 0\n1 0\n")
@@ -124,7 +125,8 @@ if(NOT result EQUAL 0)
 endif()
 
 foreach(bad IN ITEMS "mode a invalid" "step_0 i nope" "step_0 d 5" "step_0 i -1" "size_0 i 2"
-	"size_0 i 31" "log_interval_s d 0" "log_interval_s d -1" "log_interval_s i 1" "log_interval_s d 1e300"
+	"size_0 i 31" "log_interval_s d -1" "log_interval_s i 1" "log_interval_s d 1"
+	"save_interval_steps i 0" "save_interval_steps i -1" "save_interval_steps d 2"
 	"randomness d -0.1" "time_limit_s d -1" "seed i -1" "size_1 i 100" "accept_randomness d 0.1" "seed i 4oops"
 	"builder a invalid" "build_trials i 0" "build_trials d 2" "max_cluster_size i 0"
 	"cluster_beta d -1" "seed_beta d -1" "singleton_merge_beta d -1"
@@ -136,3 +138,6 @@ foreach(bad IN ITEMS "mode a invalid" "step_0 i nope" "step_0 d 5" "step_0 i -1"
 		message(FATAL_ERROR "invalid option was not rejected: ${bad}")
 	endif()
 endforeach()
+
+include("${CMAKE_CURRENT_LIST_DIR}/check_search_recording.cmake")
+check_search_recording("size_0 i 6\nstep_0 i 7\nrandomness d 0.5\n")

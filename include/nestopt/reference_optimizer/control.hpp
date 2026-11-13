@@ -20,7 +20,7 @@ struct StopCondition {
 		return timer;
 	}
 	bool reached(std::size_t steps, const TIMER::BudgetTimer& timer) const {
-		return (max_steps && steps >= *max_steps) || timer.expired();
+		return (max_steps && steps >= *max_steps) || (timer.budget() && timer.expired());
 	}
 };
 
@@ -50,18 +50,31 @@ enum class CallbackCostRepair { window, ancestors };
 // Each run owns its callback clocks. Reading or saving a tree always sees repaired caches.
 class CallbackClock {
 	using Clock = TIMER::BudgetTimer::Clock;
-	Clock::time_point output_ = Clock::now(), save_ = output_;
+	Clock::time_point polled_ = Clock::now(), output_ = polled_, save_ = polled_;
 
   public:
 	template <typename Progress, typename LatType>
 	void report(const OptimizerCallbacks<Progress, LatType>& callbacks, const Progress& progress,
 	            Agent<LatType>& agent, const OptimizerIdentifier& identifier, bool force = false, bool allow_save = true,
 	            CallbackCostRepair repair = CallbackCostRepair::window) {
-		const auto now = Clock::now();
-		const bool output = callbacks.output && (force ||
-		    std::chrono::duration<double>(now - output_).count() >= callbacks.output_interval_s);
+		report_lazy(callbacks, [&]() -> const Progress& { return progress; }, agent, identifier, force, allow_save, repair);
+	}
+
+	// Build progress only when a callback is due, after repairing the tree caches.
+	template <typename Progress, typename LatType, typename MakeProgress>
+	void report_lazy(const OptimizerCallbacks<Progress, LatType>& callbacks, MakeProgress&& make_progress,
+	                 Agent<LatType>& agent, const OptimizerIdentifier& identifier, bool force = false, bool allow_save = true,
+	                 CallbackCostRepair repair = CallbackCostRepair::window, bool allow_output = true, bool poll_time = true) {
+		if (!callbacks.output && !callbacks.save)
+			return;
+		// Step-based callbacks need no clock read between timed polling points.
+		if (force || poll_time) polled_ = Clock::now();
+		const bool output = allow_output && callbacks.output && (force ||
+		    callbacks.output_interval_s <= 0. ||
+		    std::chrono::duration<double>(polled_ - output_).count() >= callbacks.output_interval_s);
 		const bool save = allow_save && callbacks.save && (force ||
-		    std::chrono::duration<double>(now - save_).count() >= callbacks.save_interval_s);
+		    callbacks.save_interval_s <= 0. ||
+		    std::chrono::duration<double>(polled_ - save_).count() >= callbacks.save_interval_s);
 		if (!output && !save)
 			return;
 		if (agent.view()) {
@@ -70,12 +83,13 @@ class CallbackClock {
 			else
 				agent.fix_ancestors(*agent.view());
 		}
+		const auto& progress = make_progress();
 		if (output) {
-			output_ = now;
+			output_ = polled_;
 			callbacks.output(progress, agent, identifier);
 		}
 		if (save) {
-			save_ = now;
+			save_ = polled_;
 			callbacks.save(progress, agent, identifier);
 		}
 	}

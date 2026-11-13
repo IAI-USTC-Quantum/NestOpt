@@ -1,4 +1,5 @@
 file(MAKE_DIRECTORY "${WORK}")
+include("${CMAKE_CURRENT_LIST_DIR}/decode_history.cmake")
 set(parameters "size_0 i 6\nstep_0 i 40\nsize_1 i 12\noptimizer_trial i 5\n")
 
 function(run_example name)
@@ -8,7 +9,8 @@ function(run_example name)
 	if(NOT result EQUAL 0)
 		message(FATAL_ERROR "${name} failed: ${result}\n${output}\n${error}")
 	endif()
-	foreach(extension IN ITEMS snapshot tree csv option preprocess.tsv)
+	decode_history("${WORK}/${name}")
+	foreach(extension IN ITEMS snapshot tree bin option preprocess.tsv)
 		if(NOT EXISTS "${WORK}/${name}.${extension}")
 			message(FATAL_ERROR "missing ${name}.${extension}")
 		endif()
@@ -23,6 +25,12 @@ if(NOT defaults)
 	message(FATAL_ERROR "two-level preprocessing should be enabled by default")
 endif()
 file(STRINGS "${WORK}/fresh.csv" rows)
+list(LENGTH rows row_count)
+list(GET rows 0 header)
+list(GET rows 2 first_update)
+if(NOT row_count EQUAL 4 OR NOT header MATCHES ",window,trial," OR NOT first_update MATCHES "^1,")
+	message(FATAL_ERROR "step_1=2 must emit exactly two candidate attempts, not two windows")
+endif()
 list(GET rows -1 last)
 if(NOT last MATCHES "^2,")
 	message(FATAL_ERROR "fresh run did not reach step 2")
@@ -106,6 +114,7 @@ endif()
 
 foreach(bad IN ITEMS "step_0 i nope" "step_0 d 5" "size_0 i -1" "size_0 i 31" "size_1 i 2" "step_1 i -1"
 	"optimizer_trial i 0" "accept_randomness d -0.1" "log_interval_s d 0.1"
+	"save_interval_steps i 0" "save_interval_steps i -1" "save_interval_steps d 2"
 	"randomness d -0.1" "time_limit_s d -1" "seed i -1" "unknown i 1" "seed i 4oops" "seed q 4" "seed i" "seed i 4 5"
 	"builder a invalid" "build_trials i 0" "build_trials d 2" "max_cluster_size i 0"
 	"cluster_beta d -1" "seed_beta d -1" "singleton_merge_beta d -1"
@@ -117,3 +126,6 @@ foreach(bad IN ITEMS "step_0 i nope" "step_0 d 5" "size_0 i -1" "size_0 i 31" "s
 		message(FATAL_ERROR "invalid option was not rejected: ${bad}")
 	endif()
 endforeach()
+
+include("${CMAKE_CURRENT_LIST_DIR}/check_search_recording.cmake")
+check_search_recording("size_0 i 6\nstep_0 i 40\nsize_1 i 12\nstep_1 i 7\noptimizer_trial i 3\naccept_randomness d 0.5\n")

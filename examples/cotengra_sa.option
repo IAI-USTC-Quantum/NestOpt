@@ -3,7 +3,7 @@ tensor_file               a tn/peps12_12.txt
 output_prefix             a output/cotengra_sa
 seed                      i 1
 preprocess                a none
-connected_nodes_only      l 0
+require_connected_output      l 0
 restarts                  i 0
 time_limit_s              d 0
 sa_tstart                 d 2

@@ -66,6 +66,7 @@ TreeWindow<LatType> duplicate_forest_window(const TreeWindow<LatType>& source, T
 	for (auto* leaf : *source.leaves)
 		leaves.push_back(copies.at(leaf));
 	TreeWindow<LatType> result(target, copies.at(source.root), std::move(leaves));
+	result.connected = source.connected;
 	result.internal_nodes->clear();
 	for (auto* node : *source.internal_nodes)
 		result.internal_nodes->push_back(copies.at(node));
@@ -181,7 +182,7 @@ struct ForestOptimizer : CountedOptimizer {
 				current.identifier.push_back({generation, index});
 				if constexpr (requires { current.optimizer.identifier = current.identifier; })
 					current.optimizer.identifier = current.identifier;
-				current.agent.set_connected_nodes_only(agent.connected_nodes_only());
+				current.agent.set_require_connected_output(agent.require_connected_output());
 				if (configure)
 					configure(current.optimizer, current.random, current.identifier);
 				progress = {generation, index, parent, result.batches, result.initial_cost,
@@ -238,6 +239,8 @@ struct ForestOptimizer : CountedOptimizer {
 			}
 			result.best_cost = window.root->val.contraction_cost;
 		}
+		agent.finish_connected_output();
+		result.best_cost = window.root->val.contraction_cost;
 		progress.event = OptimizerEvent::finish;
 		progress.batches = result.batches;
 		progress.current_cost = progress.best_cost = result.best_cost;

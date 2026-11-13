@@ -1,150 +1,191 @@
 #ifndef NESTOPT_REFERENCE_OPTIMIZER_ANNEALING_HPP
 #define NESTOPT_REFERENCE_OPTIMIZER_ANNEALING_HPP
 
-#include "nestopt/optimizers/rotation3.hpp"
+#include "nestopt/kernels/rotation3.hpp"
+#include "nestopt/reference_optimizer/control.hpp"
+
+#include <limits>
+#include <optional>
 
 namespace nestopt {
 
-enum class AnnealingMode { fixed_temperature_count, fixed_steps_per_temperature };
-
 struct AnnealingSchedule {
-	AnnealingMode mode = AnnealingMode::fixed_temperature_count;
 	double initial_temperature = 0.1;
 	double final_temperature = 0.0001;
-	std::size_t temperature_steps = 100;
-	std::size_t updates_per_temperature = 1000;
-	double cooling_factor = 0.95;
 	bool connected = true;
+	RotationEnergy energy = RotationEnergy::global;
+	double cooling_factor = 0.9999;
 
 	void validate() const {
-		if (!std::isfinite(initial_temperature) || initial_temperature <= 0.)
-			throw std::invalid_argument("annealing initial_temperature must be finite and positive");
-		switch (mode) {
-		case AnnealingMode::fixed_temperature_count:
-			if (!std::isfinite(final_temperature) || final_temperature <= 0. || final_temperature > initial_temperature)
-				throw std::invalid_argument("annealing requires finite temperatures with 0 < final <= initial");
-			if (temperature_steps == 0)
-				throw std::invalid_argument("annealing temperature_steps must be positive");
-			break;
-		case AnnealingMode::fixed_steps_per_temperature:
-			if (updates_per_temperature == 0)
-				throw std::invalid_argument("annealing updates_per_temperature must be positive");
-			if (!std::isfinite(cooling_factor) || cooling_factor <= 0. || cooling_factor >= 1.)
-				throw std::invalid_argument("annealing cooling_factor must be finite and between 0 and 1");
-			break;
-		default:
-			throw std::invalid_argument("invalid annealing mode");
-		}
-	}
-
-	double temperature(std::size_t step) const {
-		if (step == 0)
-			return initial_temperature;
-		if (mode == AnnealingMode::fixed_steps_per_temperature)
-			return std::exp(std::log(initial_temperature) + static_cast<double>(step) * std::log(cooling_factor));
-		if (temperature_steps == 1)
-			return initial_temperature;
-		if (step + 1 == temperature_steps)
-			return final_temperature;
-		const double fraction = static_cast<double>(step) / (temperature_steps - 1);
-		return std::exp((1. - fraction) * std::log(initial_temperature) + fraction * std::log(final_temperature));
+		if (!std::isfinite(initial_temperature) || !std::isfinite(final_temperature) ||
+		    final_temperature < 0. || initial_temperature < final_temperature ||
+		    (final_temperature == 0. && initial_temperature != 0.))
+			throw std::invalid_argument("annealing requires 0 < final <= initial, or both temperatures zero");
+		if (!std::isfinite(cooling_factor) || cooling_factor <= 0. || cooling_factor > 1.)
+			throw std::invalid_argument("SA cooling_factor must be in (0, 1]");
 	}
 };
 
-struct AnnealingProgress {
-	std::size_t temperature_step;
-	std::size_t total_steps;
-	Rotation3Update update;
-	double best_cost;
-	bool temperature_finished = false;
+enum class AnnealingBestPolicy { none, track, restore };
+
+struct AnnealingProgress : Rotation3Update {
+	double best_cost = std::numeric_limits<double>::quiet_NaN();
 	OptimizerEvent event = OptimizerEvent::update;
 };
 
 struct AnnealingResult {
 	Rotation3Stats stats;
 	double initial_cost = cost_domain::additive_zero();
-	double best_cost = cost_domain::additive_zero();
+	double final_cost = cost_domain::additive_zero();
+	double best_cost = std::numeric_limits<double>::quiet_NaN();
 	std::size_t best_step = 0;
+	double time_to_best_s = 0.;
 };
-
 
 template <typename LatType = TensorNetwork>
 struct AnnealingOptimizer : CountedOptimizer {
+	static constexpr int default_steps = 100000;
 	AnnealingSchedule schedule;
-	// The optional step cap counts rotation attempts over the entire schedule.
-	StopCondition stop{{}, 60.};
+	StopCondition stop{default_steps, {}};
+	AnnealingBestPolicy best_policy = AnnealingBestPolicy::none;
 	OptimizerIdentifier identifier;
 	OptimizerCallbacks<AnnealingProgress, LatType> callbacks;
+	std::size_t output_interval_steps = 0;
+	std::size_t save_interval_steps = 0;
 	AnnealingResult result;
+
+	const typename Agent<LatType>::Backup& best_tree() const {
+		if (!best_)
+			throw std::logic_error("best_tree requires SA best tracking");
+		return *best_;
+	}
 
 	template <typename RandomEngine>
 	bool run(Agent<LatType>& agent, double, RandomEngine& rand) {
 		schedule.validate();
+		if ((!stop.max_steps && !stop.time_limit_s) || (stop.max_steps && *stop.max_steps == 0))
+			throw std::invalid_argument("SA requires a positive step limit or a time limit");
 		agent.validate_connected(schedule.connected);
-		if (!stop.time_limit_s)
-			throw std::invalid_argument("annealing requires a finite time budget");
-		auto budget = stop.start();
+		auto timer = stop.start();
 		detail::CallbackClock clock;
 		auto& window = *agent.view();
+		window.connected = window.connected && schedule.connected;
 		agent.fix_cost(true);
 		result = {};
-		result.initial_cost = result.best_cost = window.root->val.contraction_cost;
-		auto best = agent.back_up();
-		const bool split_time = schedule.mode == AnnealingMode::fixed_temperature_count;
-		auto timers = budget.split(std::vector<double>(split_time ? schedule.temperature_steps : 1, 1.));
-		if (!split_time)
-			timers.front().start();
-		Rotation3Optimizer<LatType> rotation;
-		rotation.connected = schedule.connected;
-		rotation.identifier = identifier;
-		AnnealingProgress progress{};
-		for (std::size_t step = 0; ; ++step) {
-			if (split_time && step == schedule.temperature_steps)
-				break;
-			if (step != 0 && ((stop.max_steps && result.stats.attempted >= *stop.max_steps) ||
-			    (!split_time && timers.front().expired())))
-				break;
-			auto& timer = timers[split_time ? step : 0];
-			if (split_time)
-				timer.start();
-			rotation.temperature = schedule.temperature(step);
-			rotation.stop.time_limit_s = timer.split({1.}).front().budget();
-			rotation.stop.max_steps = split_time ? std::nullopt :
-			    std::optional<std::size_t>(schedule.updates_per_temperature);
-			if (stop.max_steps) {
-				const auto remaining = *stop.max_steps - result.stats.attempted;
-				rotation.stop.max_steps = rotation.stop.max_steps ?
-				    std::min(*rotation.stop.max_steps, remaining) : remaining;
-			}
-			rotation.callbacks.output = [&](const Rotation3Update& update, const auto&, const auto&) {
-				if (update.event == OptimizerEvent::finish)
-					return;
-				const auto total = result.stats.attempted + update.step;
-				if (update.current_cost < result.best_cost) {
-					best = agent.back_up();
-					result.best_cost = update.current_cost;
-					result.best_step = total;
-				}
-				progress = {step, total, update, result.best_cost, false,
-				    step == 0 && update.step == 0 ? OptimizerEvent::start : OptimizerEvent::update};
-				clock.report(callbacks, progress, agent, identifier, progress.event == OptimizerEvent::start, true,
-				             detail::CallbackCostRepair::ancestors);
-			};
-			agent.optimize(window, rotation, window.window_cost(), rand);
-			result.stats += rotation.stats;
-			progress.temperature_finished = true;
-			progress.event = OptimizerEvent::update;
-			clock.report(callbacks, progress, agent, identifier, false, true, detail::CallbackCostRepair::ancestors);
+		result.initial_cost = result.final_cost = window.root->val.contraction_cost;
+		best_.reset();
+		const bool track_best = best_policy != AnnealingBestPolicy::none;
+		if (track_best) {
+			result.best_cost = result.initial_cost;
+			best_ = agent.back_up();
 		}
-		agent.restore(window, best);
+		const auto costs = schedule.energy == RotationEnergy::local && !track_best ?
+		    RotationCostUpdate::deferred : RotationCostUpdate::eager;
+		const auto repair = costs == RotationCostUpdate::deferred ?
+		    detail::CallbackCostRepair::window : detail::CallbackCostRepair::ancestors;
+		double temperature = schedule.initial_temperature;
+		AnnealingProgress progress{{0, temperature, false, false, result.initial_cost},
+		                           result.best_cost, OptimizerEvent::start};
+		clock.report(callbacks, progress, agent, identifier, true, true, detail::CallbackCostRepair::ancestors);
+		constexpr std::size_t clock_interval = 1000;
+		const auto stopped = [&] {
+			return (stop.max_steps && result.stats.attempted >= *stop.max_steps) ||
+			    (stop.time_limit_s && result.stats.attempted % clock_interval == 0 && timer.expired());
+		};
+		std::vector<TreeNode*> candidates;
+		candidates.reserve(window.internal_nodes->size());
+		for (auto* node : *window.internal_nodes)
+			if (node != window.root) candidates.push_back(node);
+		std::uniform_int_distribution<std::size_t> choose(0, candidates.empty() ? 0 : candidates.size() - 1);
+		std::uniform_real_distribution<double> uniform(0., 1.);
+		std::bernoulli_distribution side(0.5);
+		const bool has_callbacks = callbacks.output || callbacks.save;
+		const bool timed_callbacks = (callbacks.output && callbacks.output_interval_s > 0.) ||
+		    (callbacks.save && callbacks.save_interval_s > 0.);
+		while (!stopped()) {
+			++result.stats.attempted;
+			Rotation3Result update;
+			if (!candidates.empty()) {
+				const double u = uniform(rand);
+				const double allowance = temperature == 0. ? 0. :
+				    u == 0. ? std::numeric_limits<double>::max() : -temperature * std::log(u);
+				auto* lower = candidates[choose(rand)];
+				const bool exchange_left = side(rand);
+				update = schedule.energy == RotationEnergy::local
+				    ? attempt_rotation3_local(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root)
+				    : attempt_rotation3(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root);
+			}
+			result.stats.proposed += update.proposed;
+			result.stats.accepted += update.accepted;
+			result.stats.uphill_accepted += update.accepted && update.uphill;
+			if (track_best && update.accepted && window.root->val.contraction_cost < result.best_cost) {
+				best_ = agent.back_up();
+				result.best_cost = window.root->val.contraction_cost;
+				result.best_step = result.stats.attempted;
+				result.time_to_best_s = timer.elapsed();
+			}
+			if (has_callbacks) {
+				const bool poll_time = result.stats.attempted % clock_interval == 0;
+				const bool output = callbacks.output && (output_interval_steps ?
+				    result.stats.attempted % output_interval_steps == 0 : callbacks.output_interval_s <= 0. || poll_time);
+				const bool save = callbacks.save && (save_interval_steps ?
+				    result.stats.attempted % save_interval_steps == 0 : callbacks.save_interval_s <= 0. || poll_time);
+				// Keep timed polling independent of any additional step gate.
+				if (output || save || (timed_callbacks && poll_time))
+					clock.report_lazy(callbacks, [&]() -> const AnnealingProgress& {
+						const double current = window.root->val.contraction_cost;
+						progress = {{result.stats.attempted, temperature, update.proposed, update.accepted, current},
+						            result.best_cost};
+						result.final_cost = current;
+						return progress;
+					}, agent, identifier, false, save, repair, output, timed_callbacks && poll_time);
+			}
+			temperature = std::max(schedule.final_temperature, temperature * schedule.cooling_factor);
+			if (temperature <= schedule.final_temperature * (1. + 1e-12))
+				temperature = schedule.final_temperature;
+		}
+		if (best_policy == AnnealingBestPolicy::restore)
+			agent.restore(window, *best_);
+		const bool reorder = agent.connected_output_pending();
+		const double best_before_reorder = result.best_cost;
+		if (reorder) {
+			// Export the best snapshot in the same connected form as the terminal tree.
+			if (best_policy == AnnealingBestPolicy::track) {
+				const auto terminal = agent.back_up();
+				agent.restore(window, *best_);
+				agent.reorder_connected();
+				agent.fix_cost(true);
+				result.best_cost = window.root->val.contraction_cost;
+				best_ = agent.back_up();
+				agent.restore(window, terminal);
+			}
+			agent.reorder_connected();
+		}
 		agent.fix_cost(true);
+		result.final_cost = window.root->val.contraction_cost;
+		if (reorder && track_best &&
+		    (best_policy == AnnealingBestPolicy::restore || result.final_cost < result.best_cost)) {
+			best_ = agent.back_up();
+			result.best_cost = result.final_cost;
+		}
+		if (reorder && track_best && result.best_cost != best_before_reorder) {
+			result.best_step = result.stats.attempted;
+			result.time_to_best_s = timer.elapsed();
+		}
+		if (result.stats.accepted != 0) {
+			agent.clear_available_nodes();
+		}
 		progress.event = OptimizerEvent::finish;
-		progress.temperature_finished = false;
-		progress.update.current_cost = result.best_cost;
-		progress.update.proposed = progress.update.accepted = false;
+		progress.step = result.stats.attempted;
+		progress.best_cost = result.best_cost;
+		progress.current_cost = result.final_cost;
+		progress.proposed = progress.accepted = false;
 		clock.report(callbacks, progress, agent, identifier, true);
 		return result.stats.accepted != 0;
 	}
+
+  private:
+	std::optional<typename Agent<LatType>::Backup> best_;
 };
 
 } // namespace nestopt

@@ -109,10 +109,11 @@ template <typename NodeKey> class Preprocess {
 		return {false, it};
 	}
 
-	// A bounded candidate has exactly two distinct tensor neighbors. Contracting
+	// A bounded candidate has one or two distinct tensor neighbors. Contracting
 	// it into a side with bond product p is allowed only when the other bond and
-	// dangling-leg product q*o does not exceed p. In the dense-FLOP model this
-	// bounds the optimal-cost loss by the forced contraction's own cost; it does
+	// dangling-leg product q*o does not exceed p (q=1 with only one neighbor).
+	// In the dense-FLOP model this bounds the optimal-cost loss by the forced
+	// contraction's own cost; it does
 	// not preserve the unconstrained optimum.
 	template <typename NetType>
 	static std::pair<bool, typename NetType::IterNode> search_bounded(
@@ -133,6 +134,14 @@ template <typename NodeKey> class Preprocess {
 			auto [side, inserted] =
 			    sides.emplace(edge.nb_key(), cost_domain::weight_identity());
 			cost_domain::accumulate_weight(side->second, edge.val);
+		}
+		if (sides.size() == 1) {
+			const auto& [key, weight] = *sides.begin();
+			auto target = lat.find(key);
+			if (target != lat.end() && cost_domain::has_connection(weight) &&
+			    weight_no_greater(dangling_weight, weight))
+				return {true, target};
+			return {false, it};
 		}
 		if (sides.size() != 2)
 			return {false, it};

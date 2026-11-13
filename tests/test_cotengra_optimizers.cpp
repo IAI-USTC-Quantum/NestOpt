@@ -32,7 +32,7 @@ ct::TensorNetwork network(int count) {
 }
 
 void build(TestTree<ct::TensorNetwork>& tree, int count, bool connected = true) {
-	tree.agent.set_connected_nodes_only(connected);
+	tree.agent.set_require_connected_output(connected);
 	std::vector<int> order(count);
 	std::iota(order.begin(), order.end(), 0);
 	std::default_random_engine rng(1);

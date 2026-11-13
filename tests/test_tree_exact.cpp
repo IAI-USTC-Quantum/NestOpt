@@ -168,7 +168,7 @@ void test_exact_minimum() {
 		for (int size : {3, 6, 4, 8, 5, 7, 9, 3}) {
 			for (int trial = 0; trial < 3; ++trial) {
 				TestTree tree(make_lat(size));
-				tree.agent.set_connected_nodes_only(connected);
+				tree.agent.set_require_connected_output(connected);
 				auto order = names(size);
 				std::shuffle(order.begin(), order.end(), rand);
 				if (connected)
@@ -332,6 +332,7 @@ void test_failure_and_trivial() {
 	std::default_random_engine rand(21);
 	ct::ExactOptimizer exact;
 	TestTree disconnected(make_lat(5, true));
+	disconnected.agent.set_require_connected_output(false);
 	disconnected.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>(names(5)), rand);
 	auto window = disconnected.global_window();
 	initialize_counts(window);
@@ -339,8 +340,10 @@ void test_failure_and_trivial() {
 	for (auto* node : *window.internal_nodes)
 		saved.push_back(*node);
 	const auto before = internal_cost(window);
-	require(!operations(window).optimize(window, exact, window_cost(window), rand), "connected exact must fail on a disconnected window");
-	require(!operations(window).optimize(window, exact, window_cost(window), rand), "optimize forwards exact failure");
+	bool rejected = false;
+	try { operations(window).optimize(window, exact, window_cost(window), rand); }
+	catch (const std::invalid_argument&) { rejected = true; }
+	require(rejected, "connected exact must reject a false window tag");
 	for (std::size_t i = 0; i < saved.size(); ++i) {
 		const auto* node = (*window.internal_nodes)[i];
 		require(node->parent == saved[i].parent && node->left_child == saved[i].left_child &&
@@ -350,13 +353,14 @@ void test_failure_and_trivial() {
 	require(internal_cost(window) == before, "failed exact changed window cost");
 	exact.connected = false;
 	exact.randomness = 0.;
-	disconnected.agent.set_connected_nodes_only(false);
+	disconnected.agent.set_require_connected_output(false);
 	require(operations(window).optimize(window, exact, window_cost(window), rand), "optimize forwards exact success");
 	near(internal_cost(window), reference_cost(window, false), "disconnected unrestricted result");
 	check_local_values(window);
 	operations(window).fix_cost();
 	check_values(window);
 
+	exact.connected = true;
 	for (int size : {1, 2}) {
 		TestTree tree(make_lat(size));
 		tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>(names(size)), rand);

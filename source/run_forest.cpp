@@ -85,7 +85,6 @@ example::Result run(const OPTION::Option& option, std::ostream& curve) {
 				local.stop.max_steps = option.get<int>("forest_subtree_maxiter");
 				local.exact.connected = option.get<bool>("forest_connected");
 				local.exact.randomness = 0.01;
-				agent.validate_connected(local.exact.connected);
 				local.callbacks.output = [&](const ct::LocalProgress& progress, const auto& candidate, const auto&) {
 					update = progress;
 					const auto steps = completed_steps + progress.steps;

@@ -123,7 +123,7 @@ foreach(bad IN ITEMS "forest_num_trees i 0" "forest_num_trees i -1" "forest_gene
 	"forest_subtree_select av max"
 	"forest_subtree_weight av invalid" "forest_subtree_weight av" "forest_subtree_weight_pwr dv 0"
 	"forest_subtree_weight_pwr dv -1" "forest_subtree_weight_pwr dv" "forest_subtree_search a bfs"
-	"time_limit_s d 0" "time_limit_s d -1" "log_interval_s d 0" "restarts i -1" "step_0 i 100" "sa_temperature_steps i 4")
+	"time_limit_s d 0" "time_limit_s d -1" "log_interval_s d 0" "restarts i -1" "step_0 i 100" "sa_total_steps i 4")
 	file(WRITE "${WORK}/invalid.option" "tensor_file a ${TENSOR}\noutput_prefix a ${WORK}/invalid\n${parameters}${bad}\n")
 	execute_process(COMMAND "${PROGRAM}" "${WORK}/invalid.option"
 		RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)

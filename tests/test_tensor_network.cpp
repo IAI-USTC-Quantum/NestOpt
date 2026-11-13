@@ -254,7 +254,7 @@ void test_tree_order_load(const ct::TensorNetwork& tn, bool preprocess) {
 		auto global = loaded.global_window();
 		ct::ExactOptimizer exact;
 		exact.connected = false;
-		loaded.agent.set_connected_nodes_only(false);
+		loaded.agent.set_require_connected_output(false);
 		operations(global).optimize(global, exact, window_cost(global), rand);
 		operations(global).fix_cost();
 		reconstruct(loaded.tree, loaded.flat_edges);
@@ -366,7 +366,7 @@ void check_tree_copy(const TestTree<ct::TensorNetwork>& source) {
 	std::default_random_engine rand(19);
 	ct::ExactOptimizer exact;
 	exact.connected = false;
-	loaded_agent.set_connected_nodes_only(false);
+	loaded_agent.set_require_connected_output(false);
 	loaded_agent.optimize(global, exact, window_cost(global), rand);
 	TestOptimizer repair{[](ct::Agent<>& current) { current.fix_cost(); }};
 	loaded_agent.optimize(global, repair, window_cost(global), rand);
@@ -519,6 +519,7 @@ void test_structure() {
 	ct::TensorNetwork tn;
 	tn.node_indices.resize(4);
 	TestTree tree(tn);
+	tree.agent.set_require_connected_output(false);
 	auto* left = ct::contract(tree.leaves[2], tree.leaves[0], tree.flat_edges);
 	auto* right = ct::contract(tree.leaves[3], tree.leaves[1], tree.flat_edges);
 	tree.tree = ct::contract(left, right, tree.flat_edges);
@@ -553,6 +554,7 @@ void test_structure() {
 void test_tree_copy(const ct::TensorNetwork& tn, bool preprocess) {
 	TestTree target(tn);
 	auto& agent = target.agent;
+	agent.set_require_connected_output(false);
 	std::default_random_engine rand(41);
 	if (preprocess)
 		agent.build_tree(ct::Preprocess<int>{}, ct::RandomBuilder{}, rand);
@@ -677,7 +679,7 @@ void test_operations(const ct::TensorNetwork& tn, bool preprocess) {
 	ct::ExactOptimizer exact;
 	exact.connected = false;
 	exact.randomness = 0.;
-	agent.set_connected_nodes_only(false);
+	agent.set_require_connected_output(false);
 	operations(global).optimize(global, exact, window_cost(global), rand);
 	check_structure(agent, original_leaves);
 	operations(global).fix_cost();
@@ -774,6 +776,7 @@ std::pair<double, double> read_curve_cost_memory(const char* path, bool last) {
 	std::istringstream names(header);
 	std::istringstream values(row);
 	double cost = 0., memory = 0.;
+	std::optional<double> best_cost, best_memory;
 	bool has_cost = false, has_memory = false;
 	std::string name;
 	while (std::getline(names, name, ',')) {
@@ -785,9 +788,15 @@ std::pair<double, double> read_curve_cost_memory(const char* path, bool last) {
 		} else if (name == "weight_log10") {
 			memory = value;
 			has_memory = true;
+		} else if (name == "best_cost_log10") {
+			best_cost = value;
+		} else if (name == "best_weight_log10") {
+			best_memory = value;
 		}
 	}
 	require(has_cost && has_memory, "curve must contain cost and memory");
+	if (last && best_cost && best_memory)
+		return {*best_cost, *best_memory};
 	return {cost, memory};
 }
 

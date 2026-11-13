@@ -8,6 +8,8 @@ NestOpt 是用于寻找和优化张量网络缩并顺序的 C++23 库。输入�
 
 本库负责规划缩并顺序，不保存张量元素，也不执行实际的张量数值缩并。
 
+[算法说明](docs/algorithms.zh-CN.md)按 Preprocess、Builder、Optimizer 和 Slicing 介绍现有算法，包括 bounded 预处理的劣化界证明；对象和操作细节另见 [API 参考](docs/reference.zh-CN.md)。
+
 ## 主要功能
 
 - 随机、Greedy/Random-Greedy、路径、精确、随机聚类粗粒化和递归划分等初始树 builder。
@@ -56,7 +58,7 @@ GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本�
 
 `two_level.out` 选择较大的外层窗口，通过多次小窗口优化来优化它。每次外层 trial 都先随机重建这个窗口，再决定接受结果还是恢复旧树。
 
-随附配置使用 NLO(100,6)：目标外层窗口大小为 100，跑 1000 个外层步骤；每次 trial 做 25000 步内层 LO(6)，每个外层窗口最多尝试 5 次。
+随附配置使用 NLO(100,6)：目标外层窗口大小为 100，总共尝试 1000 个候选；每次尝试做 25000 步内层 LO(6)，每个外层窗口最多尝试 5 次。候选无论接受还是拒绝都算一步，步数用尽时可以在一个窗口的重试过程中结束。
 
 ```sh
 ./build-profile/two_level.out examples/two_level.option
@@ -72,7 +74,7 @@ GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本�
 ./build-profile/simulated_annealing.out examples/simulated_annealing.option
 ```
 
-单次 rotation 是直接调用的局部函数；`optimizers/rotation3.hpp` 的 `Rotation3Optimizer` 负责固定温度的一批旋转更新，`reference_optimizer/annealing.hpp` 的 `AnnealingOptimizer` 负责完整降温过程、两种运行模式及整轮 best 恢复。程序 `source/run_simulated_annealing.cpp` 直接配置并调用完整 optimizer。
+单次 rotation 是直接调用的局部函数；`reference_optimizer/annealing.hpp` 的 `AnnealingOptimizer` 统一负责一个温度段，配置初温、末温及每次尝试的降温倍率 `cooling_factor`。初末温相等就是恒温运行。程序 `source/run_simulated_annealing.cpp` 用三次调用拼成高温预热、降温、末温保持，阶段之间沿用同一棵当前树和随机数流。
 
 原来的 `forest_subtree_search`、`forest_subtree_weight` 和 `forest_subtree_weight_pwr` 选项已删除，策略由构造 Local 时指定。
 
@@ -80,34 +82,39 @@ GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本�
 
 | 参数 | 含义 | 默认值 |
 | --- | --- | --- |
-| `sa_mode` | `fixed_temperature_count`：固定温度点数并均分时间；`fixed_steps_per_temperature`：固定每温度尝试数，持续降温直到总预算耗尽 | `fixed_temperature_count` |
-| `sa_initial_temperature` | 初始温度，以 log10 cost 的能量差为单位 | 0.1 |
-| `sa_final_temperature` | `fixed_temperature_count` 模式的最后温度，必须为正且不大于初始温度 | 0.0001 |
-| `sa_temperature_steps` | `fixed_temperature_count` 模式的温度点数；设为 1 时只用初始温度 | 100 |
-| `sa_updates_per_temperature` | `fixed_steps_per_temperature` 模式每个温度的尝试数，须为正；包括被拒绝的尝试 | 1000 |
-| `sa_cooling_factor` | `fixed_steps_per_temperature` 模式完成一批尝试后的温度乘数，须严格介于 0 和 1 之间 | 0.95 |
-| `time_limit_s` | 每次运行的搜索时间预算，单位秒，必须为正 | 必填 |
+| `sa_initial_temperature` | 第一次尝试的温度，单位与 log10 cost 的能量差相同 | 0.1 |
+| `sa_final_temperature` | 末温下限，要求 `0 < final <= initial`，或初末温同时为 0 | 0.0001 |
+| `sa_total_steps` | 一次 run 的总旋转尝试数，包括不合法和被拒绝的尝试 | 100000 |
+| `sa_warmup_steps` | 在初温保持的尝试数，包含在总步数内 | 0 |
+| `sa_hold_steps` | 降温后在末温继续运行的尝试数，包含在总步数内 | 0 |
+| `sa_energy` | 接受概率按当前区域的总 FLOPs（`global`）或改变的两次缩并的 FLOPs 之和（`local`）计算，两者均取 log10 | global |
+| `sa_return_state` | `best` 跟踪全过程最好树并在最后恢复；`terminal` 不跟踪或备份 best，返回末态 | best |
+| `sa_output` | 是否输出进度 | 1 |
+| `log_interval_steps` | 正值表示在各阶段内每 N 次尝试采样，另记录阶段端点 | 0 |
+| `sa_save_interval_s` | 按时间覆盖保存当前 `.checkpoint.tree`；0 关闭周期保存 | 0 |
+| `sa_save_phase_trees` | 保存完成阶段的 `.warm.tree`、`.cool.tree`、`.hold.tree` 及最后的 `.terminal.tree`，均在恢复 best 之前 | 0 |
+| `time_limit_s` | 可选的时间上限，单位秒；0 表示按步数跑完 | 0 |
 | `sa_connected` | 新形成的两个局部缩并是否都要求有公共 index | 1 |
 
-`fixed_temperature_count` 模式将该分量的剩余时间预算按 `sa_temperature_steps` 均分，在初始和最终温度之间降温；每个温度用完自己的时间份额，不限制尝试数。`fixed_steps_per_temperature` 模式每个温度做 `sa_updates_per_temperature` 次尝试，然后将温度乘以 `sa_cooling_factor`。该模式不限制温度点数，也不设最终温度截止值，`sa_temperature_steps` 和 `sa_final_temperature` 不生效；总预算到期时可以打断最后一批尝试。两种模式都从上一温度的最后状态继续，最后恢复全过程找到的最优树。
+降温步数为 `sa_total_steps - sa_warmup_steps - sa_hold_steps`。没有预热时，降温段包含初末温两个端点，只有一次尝试时用初温；有预热时，降温段从初温往下降一档开始。第三段保持末温继续运行，步数为 0 的阶段跳过。时间上限可提前终止任一阶段，但不改变温程。各阶段分别在需要 SA 的分量间按大小平方加权并保底；直接做 exact 或无需优化的分量不占旋转步数。默认到全部阶段结束才恢复全过程 best。选择 `terminal` 不做 best 备份；配合局域能量时，累计 cost 缓存只在输出、保存或返回时修复。
 
-从 snapshot 续算时，从保存的树和配置的 seed 开始新的退火过程。CSV 记录每个温度的 `start`、`temperature_end` 和 `log_interval_s` 控制的周期采样，每次运行最后的 `best` 行对应该次返回的树。额外的 `.annealing.tsv` 按运行编号记录初始及最优 cost、尝试数、合法 proposal 数、接受数、上坡接受数、最优步数、搜索用时和 time-to-best。按时间停止时，同一 seed 也可能执行不同数量的更新。默认参数只是运行示例，尚未作为正式 benchmark 参数调优。
+从 snapshot 续算会从保存的树开始新一轮退火。CSV 记录初态、周期采样及最终选取的 `best` 或 `terminal`；`step` 是当前分量的旋转尝试数，`total_steps` 是本次 run 的累计尝试数。`.annealing.tsv` 记录初始、最优和最终 cost、旋转统计、最优步数、搜索用时、time-to-best 及返回策略；未跟踪的 best cost 写为 `nan`。输出和保存独立控制，关闭进度不关闭最终结果文件。默认参数是运行示例，不代表 benchmark 已调优。
 
 ### 不连通网络
 
-开启 `connected_nodes_only l 1`（默认）时，四个程序复用同一个 Agent，分别优化各连通分量。输入须为 **component-separated contraction tree（分量分离的缩并树）**：每个分量对应完整子树，内部全为连通缩并，外积仅位于顶部。不符合时在搜索前报错。窗口大小不超过当前分量的 working-frontier tensor 数。
+开启 `require_connected_output l 1`（默认）时，四个程序先将输入整理成 **component-separated contraction tree（分量分离的缩并树）**，再复用同一个 Agent，分别优化各连通分量。整理会消除分量内部的外积，使每个分量对应完整的连通缩并子树；无法消除的跨分量外积只保留在顶部。过程确定、不消耗优化器随机数。窗口大小不超过当前分量的 working-frontier tensor 数。
 
-`connected_nodes_only l 0` 保留整树搜索，不按分量分配，也不强制整理顶部。LO/NLO 须设置 `exact_connected l 0`，SA 须设置 `sa_connected l 0`，forest 须设置 `forest_connected l 0`；冲突配置直接报错。
+`require_connected_output l 0` 保留整树搜索，不按分量分配，也不强制修复输出。各优化器的 `connected` 选项只与当前 window 标签核对，不再与这个输出开关绑定：连通优化器要求 true 标签，不受限优化器可以留下 false 标签。开启输出要求时，最外层调用返回前修复当前窗口；嵌套调用中途允许出现外积。
 
-初始搜索快照之前，先按输出张量元素数（含 dangling indices）从小到大整理顶部，分量内部不动；搜索期间顶部固定。size 为 3 到 16 的分量直接做一次覆盖整个分量、randomness 为 0 的 exact 更新，不进入 LO、NLO、SA 或 Forest 迭代；更大的分量保留所选算法。exact 之后先修复分量及祖先的 cost 缓存，再记录结果。`TIMER::BudgetTimer` 按 `rho/K + (1-rho)*size_i^2/sum(size_j^2)` 分配 `time_limit_s`，其中 `rho=component_floor_fraction` 默认为 0.1。这里 size 是分量的 working-frontier tensor 数，不是输出元素数；size 为 1 或 2 时无需搜索、不分预算。各 timer 在对应分量开始时计时。原有步数上限仍生效，步数为 0 或预算已耗尽时不做更新，时间到期不打断正在进行的 exact solve。`.components.tsv` 记录所选方法、分配时间和实际耗时；CSV 增加 `component`，cost 仍为整树 cost，elapsed 从本次 run 开始累计。
+记录初始 cost 和搜索快照之前，按输出张量元素数（含 dangling indices）整理顶部：每次合并当前最小的两个，将结果重新放回排序。已经分量分离的树，其分量内部不动；搜索期间顶部固定。size 为 3 到 16 的分量直接做一次覆盖整个分量、randomness 为 0 的 exact 更新，不进入 LO、NLO、SA 或 Forest 迭代；更大的分量保留所选算法。exact 之后先修复分量及祖先的 cost 缓存，再记录结果。`TIMER::BudgetTimer` 按 `rho/K + (1-rho)*size_i^2/sum(size_j^2)` 分配 `time_limit_s`，其中 `rho=component_floor_fraction` 默认为 0.1。这里 size 是分量的 working-frontier tensor 数，不是输出元素数；size 为 1 或 2 时无需搜索、不分预算。各 timer 在对应分量开始时计时。原有步数上限仍生效，步数为 0 或预算已耗尽时不做更新，时间到期不打断正在进行的 exact solve。`.components.tsv` 记录所选方法、分配时间和实际耗时；CSV 增加 `component`，cost 仍为整树 cost，elapsed 从本次 run 开始累计。
 
-开启 root 筛选时，NLO 的接受判断和 SA 的 `log10(cost)` 能量采用所选 root 在当前窗口内最大的连通祖先的累计 cost；在整树 view 中，这就是该分量的 cost，包含冻结预处理。关闭筛选时采用当前整树窗口的 cost。日志、最终结果和 restart 比较始终采用整树 cost；NLO 的 `before_acceptance_cost_log10`、`proposed_acceptance_cost_log10` 另记录局部 trial 的接受目标。加载本身保留输入顺序，交叉合并分量的树可以在关闭筛选后优化。Slicing 会使连通性缓存失效，继续筛选搜索前可能需要重新建立分量分离的树。保持 optimizer 默认的 `connected=true` 可维持分量内部连通缩并；若使用不受限的 optimizer 引入内部外积，下一次结构检查会拒绝该树。
+开启 root 筛选时，NLO 的接受判断和 SA 的 `log10(cost)` 能量采用所选 root 在当前窗口内最大的连通祖先的累计 cost；在整树 view 中，这就是该分量的 cost，包含冻结预处理。关闭筛选时采用当前整树窗口的 cost。日志、最终结果和 restart 比较始终采用整树 cost；NLO 的 `before_acceptance_cost_log10`、`proposed_acceptance_cost_log10` 另记录局部 trial 的接受目标。库的加载操作本身保留输入顺序，程序随后调用 `prepare_connected_search`，从 snapshot 续算时也一样。库调用者在 slicing 改变分量后也应重新整理。冻结 frontier 子树不会被展开；若外积藏在其内部，会明确报错。保持 optimizer 默认的 `connected=true` 可维持搜索期间分量内部的连通缩并。
 
 ### 共用 Restart 策略
 
 四个程序都支持 `restarts`，它不属于某个 optimizer。它表示**额外的完整搜索次数**：`restarts i 0` 跑一次，`restarts i 2` 跑三次。只初始化一次，每次 restart 恢复同一棵输入树，保留预处理和 slicing，并继续使用同一 seeded RNG 的后续随机数，不重新设种子。不重新运行 builder，也不从上次结果继续。最终导出各次完整搜索返回结果中 cost 最低的一棵，相等时保留先得到的结果。
 
-每次 restart 都从同一棵已整理顶部的树开始，重复所有分量搜索。步数上限和 SA 降温配置对各分量独立生效；`time_limit_s` 是每次 restart 的总分配时间。LO 和 NLO 中 0 表示不限制时间，SA 和 Forest 则要求正的时间预算。`.restarts.tsv` 记录整树初始、最终及最优 cost 和单次、累计用时，不含初始化。最终导出最好的完整 run，不一定是最后一次。
+每次 restart 都从同一棵已整理顶部的树开始，重复所有分量搜索。各次 restart 分别计步、计时；`time_limit_s` 是每次 restart 的总分配时间。LO、NLO 和 SA 中 0 表示不限制时间；Forest 要求正的时间预算。`.restarts.tsv` 记录整树初始、最终及最优 cost 和单次、累计用时，不含初始化。最终导出最好的完整 run，不一定是最后一次。
 
 ### Forest Reconfiguration
 
@@ -207,14 +214,14 @@ preprocess           a aggressive
 | `step_0` | 单层优化步数，或两层优化每次 trial 的内层步数 | 单层为 10000；两层为 25000 |
 | `randomness` | 精确求解器使用的随机量 | 0.01 |
 | `exact_connected` | 精确求解器是否要求连通缩并 | 1 |
-| `connected_nodes_only` | 要求分量分离的树，先整理顶部，再分别优化分量；0 使用不受限的整树搜索 | 1 |
+| `require_connected_output` | 要求分量分离的树，先整理顶部，再分别优化分量；0 使用不受限的整树搜索 | 1 |
 | `preprocess` | 新建任务使用的预处理模式：`none`、`bounded` 或 `aggressive` | LO/NLO 为 `aggressive`；SA/Forest 为 `none` |
-| `time_limit_s` | 每次 restart 的总优化时间分配，单位秒；SA 和 Forest 要求正值，LO/NLO 中 0 表示不限制时间 | 0 |
+| `time_limit_s` | 每次 restart 的总优化时间分配，单位秒；Forest 要求正值；LO、NLO 和 SA 中 0 表示不限制时间 | 0 |
 | `component_floor_fraction` | 在待优化分量间均分的保底时间比例，其余按 size 平方分配 | 0.1 |
 
-`none` 保持输入网络不变。`aggressive` 是原有的 tensor-size reduction heuristic。`bounded` 只处理恰有两个不同 tensor 邻居的 tensor。设它到目标方向和另一方向的 bond dimension 乘积分别为 $p$ 和 $q$，dangling legs 的维度乘积为 $o$，则只在 $q o \le p$ 时执行该步，数值判断保留很小的浮点容差。在 dense-FLOP 模型下，每个固定 contraction 对全局最优总 cost 造成的可能劣化不超过该步本身的 cost；它不保证保留无约束的全局最优树。
+`none` 保持输入网络不变。`aggressive` 是原有的 tensor-size reduction heuristic。`bounded` 处理有一个或两个不同 tensor 邻居的 tensor。设它到目标方向和另一方向的 bond dimension 乘积分别为 $p$ 和 $q$，dangling legs 的维度乘积为 $o$，则只在 $q o \le p$ 时执行该步，数值判断保留很小的浮点容差。只有一个邻居时取 $q=1$，条件为 $o\le p$，因此包含没有 dangling leg 的初态张量；只有维度为 1 的 bond 不算连通吸收。在 dense-FLOP 模型下，每个固定 contraction 对全局最优总 cost 造成的可能劣化不超过该步本身的 cost；它不保证保留无约束的全局最优树。
 
-例如，设置 `builder a rcc`、`build_trials i 8`，会先预处理一次，再从相同的预处理结果生成 8 棵初始树，保留 cost 最低的一棵。四个 RCC 参数只在 `builder=rcc` 时使用。这些选项只控制 `mode=new` 的初始建树，不影响 `load`、`resume`，也不改变两层程序内部的随机重建和 `optimizer_trial`。五个程序共用的参数读取、校验、建树和加载、restart 策略、结果文件输出集中在 [run_common.hpp](source/run_common.hpp)；专有参数、优化循环和曲线格式仍留在各自的 `.cpp` 中。`size_0`、`step_0`、`randomness` 和 `exact_connected` 只适用于 LO/NLO；SA 使用上面所选的降温模式，Forest 使用自己的局部求解配置。
+例如，设置 `builder a rcc`、`build_trials i 8`，会先预处理一次，再从相同的预处理结果生成 8 棵初始树，保留 cost 最低的一棵。四个 RCC 参数只在 `builder=rcc` 时使用。这些选项只控制 `mode=new` 的初始建树，不影响 `load`、`resume`，也不改变两层程序内部的随机重建和 `optimizer_trial`。五个程序共用的参数读取、校验、建树和加载、restart 策略、结果文件输出集中在 [run_common.hpp](source/run_common.hpp)；专有参数、优化循环和曲线格式仍留在各自的 `.cpp` 中。`size_0`、`step_0`、`randomness` 和 `exact_connected` 只适用于 LO/NLO；SA 按上面给出的总旋转尝试数降温，Forest 使用自己的局部求解配置。
 
 `builder a greedy` 使用 [Cotengra Greedy 的评分约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB / greedy_costmod - greedy_costmod * (S_A + S_B)`，其中 `S` 是包含自由脚在内的张量元素数。温度为 0 时选评分最低的相邻张量对；正温度时使用 `sign(s) * ln(abs(s)) - greedy_temperature * Gumbel`，其中 `s=0` 的确定性项定义为 0。每个候选保留自己的扰动，直到任一端点被合并，不是在每一步对所有候选重新做 softmax 采样。按 cotengrust 0.2.1 的规则，平行 bond 分别产生初始候选；新张量产生后，每个不同邻居只加入一个候选。维度为 1 的 bond 不连接搜索分量，但源网络和 cost 计算保留原状。各分量的输出按大小从小到大合并。builder 内部不进行通用预处理，官方基线应设 `simplify=False`。
 
@@ -232,11 +239,11 @@ preprocess           a aggressive
 | --- | --- | --- | --- |
 | `log_interval_s` | 单层、SA 及 Forest | 曲线周期采样的间隔，单位秒 | 0.1 |
 | `size_1` | 两层 | 外层窗口大小，不小于 `size_0` | 100 |
-| `step_1` | 两层 | 外层步数 | 1000 |
+| `step_1` | 两层 | 候选尝试总次数，包括被拒绝的候选 | 1000 |
 | `optimizer_trial` | 两层 | 每个外层窗口最多尝试几次 | 5 |
 | `accept_randomness` | 两层 | 外层 linear accept 使用的随机量 | 0.01 |
 
-单层程序先记录初始状态，之后在每个 `log_interval_s` 周期内第一次完成优化步骤时输出，最后一步始终输出，错过的周期不补发。单层程序在每步结束后检查时间上限，两层程序在完整的外层步骤结束后检查，因此最多要等当前更新完成才会停止。精确求解的计算量随窗口大小迅速增长，增大 `size_0` 可能显著增加用时。
+单层程序先记录初始状态，之后在每个 `log_interval_s` 周期内第一次完成优化步骤时输出，最后一步始终输出，错过的周期不补发。两层 CSV 的 `step`、`window`、`trial` 分别记录累计候选尝试数、当前外层窗口编号和窗口内的第几次尝试。NLO 在每个候选开始前检查步数和时间上限，不中断已经开始的内层优化，因此时间上限最多超出一个正在计算的候选。精确求解的计算量随窗口大小迅速增长，增大 `size_0` 可能显著增加用时。
 
 ### 输出和续算
 
@@ -322,13 +329,13 @@ int main() {
 #include "nestopt/component_search.hpp"
 
 agent.work_on(tree);
-agent.set_connected_nodes_only(true);
+agent.set_require_connected_output(true);
 auto window = tree.preprocessed_window();
 ct::prepare_connected_search(agent, window, rand);
 agent.optimize(window, optimizer, window.window_cost(), rand);
 ```
 
-optimizer 通过 `Agent::choose_sub_window` 选 root，或在自己的 sampler 中检查 `agent.window_root_allowed(root)`；SA 检查 `upper`。程序通过 `tree.component_windows()` 和 `work_on(tree, component_root)` 分别搜索各分量，使用分配到的 timer。
+`window.connected` 表示其不透明 frontier 之上的每次缩并都连通。子窗口保守继承父标签，返回时只能劣化直接父窗口；修复只改善当前窗口。候选 root 按大小选取，不再逐节点缓存或筛选连通性。程序通过 `tree.component_windows()` 和 `work_on(tree, component_root)` 分别搜索各分量，使用分配到的 timer。
 
 加载使用 `Tree<>::read(input)` 或 `tree.load_tree(compact)`，之后通过 `work_on(tree)` 绑定；`Agent::load_tree` 已移除。Snapshot 读取保留原缓存，优化前调用 `tree.fix_cost()` 修复累计 cost 和最大张量大小。
 

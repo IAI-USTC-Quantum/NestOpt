@@ -37,7 +37,7 @@ foreach(method IN ITEMS forest sa)
 		set(connected 1)
 	endif()
 	foreach(repeat IN ITEMS a b)
-		run_example(${method}_${repeat} "algorithm a ${method}\nconnected_nodes_only l ${connected}\nmode a load\ntree_input a ${WORK}/initial.tree\n")
+		run_example(${method}_${repeat} "algorithm a ${method}\nrequire_connected_output l ${connected}\nmode a load\ntree_input a ${WORK}/initial.tree\n")
 		if(NOT ${method}_${repeat}_initial STREQUAL initial_initial OR ${method}_${repeat}_work LESS 1)
 			message(FATAL_ERROR "${method}: wrong starting tree or no work")
 		endif()
@@ -53,8 +53,8 @@ foreach(method IN ITEMS forest sa)
 		message(FATAL_ERROR "forest exceeded the configured 3 * 2 * 3 solves")
 	endif()
 	# Reload both outputs without doing any work, including outer-product SA paths.
-	run_example(${method}_final "algorithm a sa\nconnected_nodes_only l 0\nmode a resume\nsnapshot_input a ${WORK}/${method}_a.snapshot\ntime_limit_s d 1e-12\n")
-	run_example(${method}_best "algorithm a sa\nconnected_nodes_only l 0\nmode a load\ntree_input a ${WORK}/${method}_a.best.tree\ntime_limit_s d 1e-12\n")
+	run_example(${method}_final "algorithm a sa\nrequire_connected_output l 0\nmode a resume\nsnapshot_input a ${WORK}/${method}_a.snapshot\ntime_limit_s d 1e-12\n")
+	run_example(${method}_best "algorithm a sa\nrequire_connected_output l 0\nmode a load\ntree_input a ${WORK}/${method}_a.best.tree\ntime_limit_s d 1e-12\n")
 	execute_process(COMMAND "${CHECKER}" --check-costs
 		"${${method}_final_initial}" "${${method}_a_final}"
 		"${${method}_best_initial}" "${${method}_a_best}" RESULT_VARIABLE result)
@@ -66,7 +66,7 @@ endforeach()
 foreach(bad IN ITEMS "algorithm a invalid" "forest_num_trees i 0" "forest_num_restarts i -1"
 	"subtree_size i 31" "subtree_maxiter i -1" "subtree_search av invalid"
 	"subtree_search av" "subtree_weight_pwr dv 0" "secondary_weight d -1"
-	"algorithm a sa\nconnected_nodes_only l 1" "algorithm a sa\nconnected_nodes_only l 0\nsa_tsteps i 0")
+	"algorithm a sa\nrequire_connected_output l 1" "algorithm a sa\nrequire_connected_output l 0\nsa_tsteps i 0")
 	file(WRITE "${WORK}/invalid.option" "${parameters}${bad}\n")
 	execute_process(COMMAND "${PROGRAM}" "${WORK}/invalid.option" RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET TIMEOUT 30)
 	if(NOT result EQUAL 1)

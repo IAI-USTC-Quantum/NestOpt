@@ -37,6 +37,7 @@
 !/tests/**/*.hpp
 !/tests/test_one_level.cmake
 !/tests/test_two_level.cmake
+!/tests/check_search_recording.cmake
 !/tests/test_simulated_annealing.cmake
 !/tests/test_restarts.cmake
 !/tests/test_forest.cmake
@@ -49,10 +50,12 @@
 !/tn/*.txt
 !/tn/README*.md
 
-# Public API documentation only.
+# Public API and algorithm documentation.
 !/docs/
 !/docs/reference.md
 !/docs/reference.zh-CN.md
+!/docs/algorithms.zh-CN.md
+!/docs/algorithms.zh-CN.outline.md
 
 # macOS resource forks can have the same extension as an allowed file.
 ._*

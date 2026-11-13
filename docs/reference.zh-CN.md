@@ -2,6 +2,8 @@
 
 [English](reference.md) | [简体中文](reference.zh-CN.md)
 
+算法原理、更新规则及数学证明见[算法说明](algorithms.zh-CN.md)；本页侧重对象和操作。
+
 ## 对象（内容）
 
 - **TensorNetwork（输入 TN）**：
@@ -58,7 +60,7 @@
 
 - **WindowExpansion（展开结果）**：窗口 leaves、internal nodes 和展开时累加的 cost。cost 随选择结果单独返回，不存入 TreeWindow。
 
-- **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `aggressive`，并可用 `avoids` 排除节点。`bounded` 使用双邻居 $q o \le p$ 判据，在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
+- **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `aggressive`，并可用 `avoids` 排除节点。`bounded` 对单邻居和双邻居使用 $q o \le p$ 判据，没有第二个邻居时取 $q=1$，因此可以吸收初态张量。在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
 
 - **GreedyBuilder（初始建树或窗口重建）**：位于 `nestopt/builders/greedy.hpp`。公开参数 `costmod=1`、`temperature=0` 必须有限，且 `costmod>0`、`temperature>=0`。`run(lat, absorb, contract, rand)` 连接全部输入节点并返回最终节点值。使用 [Cotengra 的 size-score 约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB/costmod - costmod*(S_A+S_B)`。`S` 是实际元素数，不是 LINEAR 域内部的平方根 weight；用符号和 log magnitude 比较分数，避免把很大的 LOG 域 size 取指数。零温度直接最小化 `s`，不消耗随机数；正温度最小化 `sign(s)*ln(abs(s)) - temperature*Gumbel`，`s=0` 的 signed-log 项取 0。候选优先级缓存到任一端点改变，严格同分时按插入顺序选择。按 cotengrust 0.2.1 的规则，每条非单位维度的平行 bond 分别加入带独立扰动的初始候选；合并后，每个不同邻居只加入一个候选。选中一对张量后缩并它们之间的全部平行 bond，自由脚计入大小。通过惰性失效的堆，只更新新张量涉及的候选。完成各有效连通分量后，按输出大小从小到大合并，不再消耗随机数。维度为 1 的 bond 不连接搜索分量，但保留在源网络和 cost 计算中。参数在单次调用中固定，不保存树、种群、预处理策略或跨调用的 RNG/cache；重复构建并按 FLOP cost 取最好使用 `Agent::build_tree(..., build_trials)`，窗口重建使用 `Agent::rebuild_window`。与 `TensorNetwork` 一样不支持自环和超边。这是规则层面的本地实现，不复刻 Rust 的哈希遍历次序、float32 精度或随机数流。
 
@@ -76,7 +78,7 @@
 
 - **CountedOptimizer（普通 optimizer 的计数基类）**：用户编写的普通 optimizer 继承它，只需实现 run。基类的 init 调用 Agent 建立当前窗口计数；finish 调用 Agent 在存在父窗口时恢复父层计数，不修复 cost 或 memory。没有虚函数，也不保存一份计数表。ExactOptimizer 和 OrderedOptimizer 不继承它。
 
-- **Rotation3Optimizer（单温度更新）**：位于 `nestopt/optimizers/rotation3.hpp`，继承 CountedOptimizer。参数为 `temperature`、`stop`、`connected`，内部直接调用三子树 rotation 函数。完整的 `AnnealingOptimizer` 位于 `nestopt/reference_optimizer/annealing.hpp`，负责降温及整轮最优树恢复。
+- **AnnealingOptimizer（一个温度段）**：位于 `nestopt/reference_optimizer/annealing.hpp`，继承 CountedOptimizer。`schedule` 配置初末温、逐步降温倍率、连通性和能量，`stop`、`best_policy` 及独立输出/保存回调控制执行。初末温相等就是恒温运行，内部直接调用 rotation 函数。
 
 - **Reference optimizers**：`nestopt/reference_optimizer/` 提供 `LocalOptimizer`、`NestedOptimizer`、`AnnealingOptimizer` 及 `ForestOptimizer<Optimizer>`。每个对象自行持有停止配置、输出/保存回调及调用标识，均通过 `Agent::optimize` 使用；程序层只解析参数、配置算法及文件输出。
 
@@ -213,20 +215,19 @@ Greedy 的评分相减在 `abs(ln(added) - ln(removed)) <= 1e-12` 时按零处�
 - **`agent.component_cost()`**
   - 读取显式绑定分量根的累计 contraction_cost，包含冻结的 frontier 子树；整树绑定时返回整树 cost，不修复缓存。局部更新或恢复后，读取整树 cost 前需刷新祖先缓存。
 
-- **`agent.set_connected_nodes_only(value)` / `agent.connected_nodes_only()`**
-  - 默认 true，只能在 idle 时设置。true 按 root 下方全部原始 tensors 的连通性筛选局部窗口；false 允许全部满足大小条件的 root。false 时，Exact、Ordered 和 SA 的 `connected` 必须也为 false，由 `agent.validate_connected(connected)` 校验。
-  - 外层优化窗口可以不连通：这是选局部 root 的规则，不是对所有 `optimize` 调用的禁令。`choose_sub_window` 自动应用筛选；自行抽样的 optimizer 调用 `agent.window_root_allowed(root)`，rotation 检查 `upper`。
-  - `agent.is_connected(root)` 判断有效张量子网络连通性，能识别外积子树被另一个 tensor 重新连通的情况。分量划分、builder 邻接和连通 rotation 检查均忽略维度为 1 的 bond，但保留其 indices 和 cost 计算。缓存随重新绑定、slicing、窗口重建、优化、恢复和节点刷新失效。直接调用 rotation kernel 后，用 `agent.invalidate_connectivity(lower)` 清除变化节点的缓存，并清除候选 root 列表。
-  - 对已经绑定且建好的 Tree 开启时检查 `is_component_separated()`；最外层 `optimize`、forest 搜索及程序搜索开始前也做检查。可用 `agent.validate_connected_tree()` 显式检查，关闭开关时该函数不做事。非法结构在 optimizer 执行前抛出 `std::invalid_argument`，嵌套调用不重复扫描整树。
-  - 这个开关不负责分配步数、时间或遍历分量。Forest 候选继承开关。绑定和加载不重排输入树，交叉合并分量的输入可在关闭开关后搜索。开启时 optimizer 须维持该结构；默认 `connected=true` 会阻止分量内部外积。
+- **`agent.set_require_connected_output(value)` / `agent.require_connected_output()`**
+  - 默认 true，只能在 idle 时修改。要求最外层 `optimize` 返回时窗口连通，不要求中间每一步都连通。不连通网络逐分量优化，分量之间不可避免的顶部外积留在这些窗口之外。false 只取消最终输出要求，并不禁止使用连通优化器。
+  - `window.connected` 表示不透明 frontier 之上的每次缩并都连通。直接构造窗口时建立初始标签；搜索中选出的子窗口直接继承标签，不重新扫描。不同的子窗口进入优化时保守继承父标签，返回时只对直接父窗口执行 `parent.connected &= child.connected`。同一个窗口的嵌套调用共享标签，不提前传播。`window.parent` 在调用期间指向直接父窗口，返回时恢复。
+  - `agent.validate_connected(true)` 拒绝 false 标签，Debug 构建另行断言实际结构。Exact、Ordered、Local、SA 均按自身的 `connected` 参数检查。允许外积的更新保守留下 false，即使实际结果恰好没有外积也不升级；true 子窗口和恢复快照都不会把 false 父窗口升级。
+  - `agent.reorder_connected()` 只修复当前窗口，保持 root、节点池和不透明 frontier，只有这项修复能把当前窗口已有的 false 标签变为 true。窗口本身包含多个独立分量时会报错。`agent.finish_connected_output()` 只在最外层且需要连通输出时执行修复，并在最终回调前刷新 cost；Agent 正常返回时也会兜底执行。同窗口 SA→LO 串联在后续 LO 要求连通输入时先修复。
+  - 已删除逐节点连通性缓存、失效维护和选根筛选。`agent.is_connected(root)` 仅保留为无缓存的诱导张量网络连通性查询，与 window 标签含义不同。有效连通性忽略维度为 1 的 bond，但保留其 indices 和 cost。开启输出要求时，可以调用 `agent.validate_connected_tree()` 显式检查整树是否分量分离。
 
 - **`prepare_connected_search(agent, window, rand)`**
-  - 包含 `nestopt/component_search.hpp`。搜索前检查分量分离结构，只重建跨分量顶部，每次按元素数取当前最小的两个输出合并。不消耗随机数，不进入分量内部。
-  - 要求 Agent 为 idle、绑定整树，且传入的整树窗口暴露全部跨分量合并。复用原内部节点池和全局 root，修复顶部 cost、最大张量大小，并刷新传入窗口的节点和候选缓存。分量内部的数值和连接不变。返回顶部 child 连接是否改变；关闭筛选时直接返回 false。
-  - 四个程序在保存初始 restart 快照、记录初始 cost 之前调用一次，零步运行也执行。随后各分量搜索保持顶部不变。最小优先不声称保证全局 FLOP 最优。
+  - 包含 `nestopt/component_search.hpp`。沿原树向上推迟不连通部分的合并，直到能通过真实 bond 缩并；多个连通候选可选时取局部缩并 cost 最小者。各分量完整形成后，顶部每次按元素数取当前最小的两个输出合并，结果重新加入排序。不消耗随机数。
+  - 要求 Agent 为 idle、绑定整树，且整树窗口暴露待调整的缩并。复用原内部节点池和全局 root，重算 cost、最大张量大小，并刷新传入窗口的节点和候选缓存。已经分量分离的树，其分量内部保持不变。冻结 frontier 子树不展开，内部藏有外积时报错。返回树是否改变；关闭筛选时直接返回 false。
+  - LO、NLO、SA、Forest 程序在保存初始 restart 快照、记录初始 cost 之前调用，零步运行和 resume 也执行。Cotengra 对比程序开启筛选时同样调用，其不受限 SA 模式不变。随后各分量搜索保持顶部不变。整理不声称保证全局 FLOP 最优。
 
-- **`agent.acceptance_root(root)`**
-  - 开启筛选时，返回所选 root 在当前 view 内最高的连通祖先；对整树 view 中逐分量完成的起点，这就是对应分量根。关闭筛选时返回当前 view 的 root。NLO 和 SA 采用它的累计 cost 判断接受，程序日志和最终最优结果仍使用整树 cost。调用前相关累计缓存必须正确。
+- NLO 使用所在父窗口根的累计 cost 判断接受；逐分量调度保证其他分量不进入这个窗口。程序日志和最终最优结果仍使用整树 cost。
 
 - **`agent.tree_cost()`**
   - 目的：读取整棵树的累计缩并 cost。
@@ -260,7 +261,7 @@ Greedy 的评分相减在 `abs(ln(added) - ln(removed)) <= 1e-12` 时按零处�
   - 目的：从当前窗口中选择一个子窗口，先由 chooser 选 root，再由 expander 展开。
   - 维护了什么：必要时按现有 leaf_num 建立可选 roots；生成子窗口的 root、leaves、internal_nodes，以 std::pair<TreeWindow, double> 返回窗口及展开时累加的内部 cost，不做额外遍历。
   - 没有维护什么：不初始化或修复 leaf_num，不修复节点的 indices 或 cost/weight；leaf_num 仍属于父窗口层。
-  - 约定：size 至少为 2。通常候选 root 至少覆盖 `max(floor(0.8*size),3)` 个父层 leaves，size=2 时至少覆盖 2 个，并通过 `window_root_allowed`。当前窗口不连通且开启筛选时，大小门槛不超过最大连通 root 的 leaf 数（size>2 时门槛仍至少为 3），使大窗口配置也能处理较小分量。无候选时报错，程序会提前检查并正常结束。实际子窗口 leaf 数为目标 size 与所选 root 父层 leaf 总数的较小值。chooser 实现 `run(window,rand)`，从 window.available_nodes() 返回节点；expander 实现 `run(window,root,size,rand)`，返回完整 WindowExpansion。
+  - 约定：size 至少为 2。候选 root 至少覆盖 `max(floor(0.8*size),3)` 个父层 leaves，size=2 时至少覆盖 2 个，不再按连通性筛选。优化器将请求大小限制在当前分量的 frontier 大小以内。无候选时报错，程序会提前检查并正常结束。实际子窗口 leaf 数为目标 size 与所选 root 父层 leaf 总数的较小值。chooser 实现 `run(window,rand)`，从 window.available_nodes() 返回节点；expander 实现 `run(window,root,size,rand)`，返回完整 WindowExpansion。
 
 - **`agent.back_up(sub_window)`**
   - 目的：保存子窗口，供拒绝更新后恢复。
@@ -306,36 +307,42 @@ Greedy 的评分相减在 `abs(ln(added) - ln(removed)) <= 1e-12` 时按零处�
 
 ### 模拟退火
 
-`Rotation3Optimizer` 在一个固定 `temperature` 下执行 NNI 尝试，自行检查 `stop.max_steps` 和 `stop.time_limit_s`。每次从窗口中除 root 外的 internal nodes 均匀选一个，对应一条 internal parent-child edge，再均匀选一个 child 与 sibling 交换。同一条 edge 和同一个 child 方向可以逆转此变换。局部 rotation 的 root `upper` 必须通过 `agent.window_root_allowed`。`connected=true` 时，重排前后的两个局部缩并都必须有公共指标，保证正反方向适用同一限制。不合要求的尝试计为拒绝，不重抽。分量分离的起始树允许固定的顶部外积，但分量内部外积不满足 `connected_nodes_only=true` 要求的结构。
+`AnnealingOptimizer` 按一个可配置温度段执行 NNI 尝试，自行检查 `stop.max_steps` 和 `stop.time_limit_s`。每次从窗口中除 root 外的 internal nodes 均匀选一个，再均匀选一个 child 与 sibling 交换。同一条 edge 和同一 child 方向可以逆转此变换。`schedule.connected=true` 要求 true 窗口标签并保持连通缩并，不连通 proposal 计为拒绝、不重抽；false 允许外积并留下 false 标签，不逐次维护连通性缓存或筛选 root。当 SA 是最外层调用且要求连通输出时，它在最终报告前修复返回的树及导出的 best 快照；嵌套 SA 将修复交给调用者。
 
-接受能量为 $E=\log_{10}F$，其中 $F$ 是 `agent.acceptance_root(upper)` 的累计 cost，包含固定的 frontier 子树 cost。开启筛选时不纳入无关分量，关闭时使用当前窗口的完整 cost。Metropolis 接受下降及相等的 cost，上坡接受概率为 $\exp[-(E'-E)/T]$；温度为 0 时只接受不增大的 proposal。LINEAR 和 LOG 构建均采用此定义。统一接口中的 `cost` 参数未使用；SA 在开始时修复当前窗口的累计缓存，frontier 子树的值需事先正确。Observer 的 cost、`final_cost` 和降温过程的最优树选择仍针对完整的当前窗口。
+接受能量为 $E=\log_{10}F$。默认 `RotationEnergy::global` 使用固定窗口的累计 cost，包含固定 frontier 子树、不含窗口外分量；`RotationEnergy::local` 只取改变的两个节点各自的缩并 cost（`this_cost`）之和，不包括其子树的累计 cost。两种规则的升降方向相同，相对变化量不同。Metropolis 接受下降及相等的 cost，上坡接受概率为 $\exp[-(E'-E)/T]$；温度为 0 时只接受不增大的 proposal。LINEAR 和 LOG 构建均采用此定义。统一接口中的 `cost` 参数未使用；SA 在开始时修复当前窗口的累计缓存，frontier 子树的值需事先正确。Observer 的 cost、`result.final_cost` 和最优树选择仍针对完整的当前窗口。
 
-`nestopt/kernels/three_subtree_rotation.hpp` 中的 rotation 是直接调用的内联函数，不是 Optimizer。`propose_three_subtree_rotation` 使用可复用的 `ThreeSubtreeRotation` 临时对象计算候选，不改树；`rotation_cost` 沿受影响的祖先路径算到指定 root；`apply_three_subtree_rotation` 接受候选并修复这段路径的 cost/max-size 缓存，随后该 proposal 失效。每次 proposal 不构造小窗口、不遍历整个窗口，也不备份树。选中的 lower 必须是 internal node，且其 internal parent 也在窗口内；提案与写回之间树不能改变。root/frontier 地址、总 boundary 和 internal-node pool 保持不变。直接调用 kernel 时，由调用者维护可选 root 列表。
+`nestopt/kernels/rotation3.hpp` 中的 rotation 是直接调用的内联函数，不是 Optimizer。`propose_three_subtree_rotation` 使用可复用的 `ThreeSubtreeRotation` 临时对象计算候选，不改树；`rotation_cost` 沿受影响的祖先路径算到指定 root；`apply_three_subtree_rotation` 接受候选并修复这段路径的 cost/max-size 缓存，随后该 proposal 失效。每次 proposal 不构造小窗口、不遍历整个窗口，也不备份树。选中的 lower 必须是 internal node，且其 internal parent 也在窗口内；提案与写回之间树不能改变。root/frontier 地址、总 boundary 和 internal-node pool 保持不变。直接调用 kernel 时，由调用者维护可选 root 列表。
 
-SA 接受变换后清除当前窗口的可选 root 列表，维护累计缓存，在回调及返回前修复祖先，返回时恢复上层计数。`stats` 记录尝试数、合法 proposal 数、接受数和上坡接受数。自身 `stop` 支持步数和时间上限，不需要外部停止回调。独立的 `callbacks.output`、`callbacks.save` 接收进度、真实 Agent 及可选 forest 标识，各自配置频率；`Rotation3Update::event` 区分开始、更新和结束。回调不能修改树。`run` 返回是否接受过 proposal，留下最后的 Markov-chain 状态，供下个温度继续；降温和整轮 best 恢复由 `AnnealingOptimizer` 负责。
+在回调或返回边界清除可选 root 列表，不逐次旋转清除。局域能量且 `best_policy=none` 时，累计 cost/max-size 缓存延迟到回调或返回前修复；接受判断不需要这些累计值。全局能量或 best 跟踪模式逐次维护缓存。连通性标签在优化器调用边界处理，不在每次旋转中维护。`result.stats` 记录尝试数、合法 proposal 数、接受数和上坡接受数。独立的 `callbacks.output`、`callbacks.save` 接收进度、真实 Agent 及可选 forest 标识；时间间隔放在 `callbacks` 中，`output_interval_steps`、`save_interval_steps` 可再限制步数频率，0 表示不限制。开始和结束总会通知已安装的回调。回调不能修改树。无回调、无时间限制时，循环内不读时钟，启用 best 跟踪并发现更好结果时的计时除外。
 
 ```cpp
 #include "nestopt/reference_optimizer/annealing.hpp"
 
 nestopt::AnnealingOptimizer annealing;
-annealing.schedule.mode = nestopt::AnnealingMode::fixed_temperature_count;
-annealing.schedule.temperature_steps = 100;
-annealing.stop.time_limit_s = 60.;
+annealing.schedule.initial_temperature = 0.1;
+annealing.schedule.final_temperature = 0.0001;
+annealing.schedule.cooling_factor = std::pow(0.0001 / 0.1, 1. / 99999.);
+annealing.stop.max_steps = 100000;
+annealing.best_policy = nestopt::AnnealingBestPolicy::restore;
 agent.optimize(window, annealing, window.window_cost(), rand);
 const auto& result = annealing.result;
 ```
 
-`AnnealingOptimizer` 自带两种模式，均要求有限的 `stop.time_limit_s`。`fixed_temperature_count` 将时间均分给 `schedule.temperature_steps` 个几何降温点，每个温度的 Rotation3Optimizer 按自己的时间上限停止，不限步数。`fixed_steps_per_temperature` 每个温度最多尝试 `schedule.updates_per_temperature` 步，温度乘以 `schedule.cooling_factor`，直到自身总时间耗尽；最后一个温度可因时间不足提前结束。后一模式忽略 `temperature_steps` 和 `final_temperature`，不重新升温；温度下溢到零后仍继续到时间耗尽。可选 `stop.max_steps` 限制整轮累计尝试数。
+第 $i+1$ 次尝试使用 $T_i=\max(T_{\rm final},T_{\rm initial}q^i)$，其中 `schedule.cooling_factor` 是倍率 $q\in(0,1]$；非法和拒绝的尝试也推进降温。到达末温后继续恒温运行，直到达到停止条件。初末温相等表示恒温，两者同时为 0 表示只接受 cost 不增大的更新；其他情况要求 `0 < final <= initial`。至少设置正的步数上限或时间上限之一；可以只按时间停止，时间限制不会改变降温速度。
 
-各温度从上一温度的最后状态继续，整轮记录每次严格改善并在结束时恢复 best，修复 cost 后再触发最终保存。它与 Rotation3Optimizer 分别拥有自己的回调、频率和 identifier；外层回调使用 `AnnealingProgress::event` 区分整轮开始、更新及结束，`temperature_finished` 标记温度批次结束，更新包含累计步数和 best cost。forest 将完整退火调用视为原子操作，不改写它的停止设置。程序参数解析及输出衔接在 `source/run_simulated_annealing.cpp`；库根目录不再另设调用封装。
+`AnnealingBestPolicy::none`（默认）不跟踪或备份 best，返回末态；`track` 保留最好树的备份，但仍返回当前末态；`restore` 在最终回调之前恢复 best。`best_tree()` 提供已跟踪的备份，关闭跟踪时调用会报错。`result.initial_cost`、`final_cost`、`best_cost`、`best_step` 和 `time_to_best_s` 每次调用重新统计，未跟踪的 `best_cost` 为 NaN。`AnnealingProgress` 包含事件、尝试步号、温度、当前 cost 和最好 cost。`run` 返回是否接受过 proposal。Forest 将整个调用视为原子操作。
+
+程序层用同一种 SA 拼接高温预热、降温和末温保持。各段沿用当前树及随机数流，通过 `track` 保留全过程 best，但不在段间恢复。`sa_total_steps` 包含 `sa_warmup_steps` 和 `sa_hold_steps`，其余步数用于降温，两个保持段默认均为 0。`sa_return_state=best` 只在全部阶段结束后恢复全过程 best，`terminal` 关闭跟踪。进度输出、周期保存及阶段末保存独立配置。通用 SA 内部不再包含专门的预热或末温保持循环。
 
 完整搜索的 restart 属于应用层策略，由 `source/run_common.hpp` 中共用的普通函数 `example::run_restarts` 实现，不属于 `AnnealingSchedule` 或某个 Optimizer。LO、NLO、SA 和 Forest 都调用这个外层函数。它在每次额外搜索前恢复原始树，最后恢复各次返回结果中 cost 最低的一棵。搜索回调自行管理 optimizer 和随机数流，返回时须保持 cost 缓存正确、窗口 root/node pool/frontier 不变。程序参数 `restarts` 表示额外搜索次数（默认 0），步数和时间上限均按单次搜索配置；`.restarts.tsv` 记录各次 cost、选中的最好结果编号及累计用时。
 
 ### Reference Optimizers
 
+`annealing_local.hpp` 提供 `AnnealingLocalOptimizer<LatType>`：默认先用局域能量在固定温度 1 做 100 万次 SA 尝试，再做 1000 次 LO(12)，LO 沿用 randomness=0.01。公开成员 `sa` 和 `lo` 各自保存参数、统计和停止条件。SA 默认没有输出/保存回调，也不跟踪或备份 best。两段沿用同一窗口的当前树和随机数流，最后返回 LO 末态，不额外挑选 best。组合层将 `identifier` 传给两段，也可作为 `NestedOptimizer<AnnealingLocalOptimizer<>>` 的内层优化器。SA 留下 false 标签而后续 LO 要求连通输入时，组合层先修复；不受限 LO 则直接延续 SA。最外层返回时执行 Agent 的输出要求。Local 同样使用窗口标签协议，不临时切换 Agent 的全局设置。
+
 `nestopt/reference_optimizer/local.hpp` 中的 `LocalOptimizer<LatType, Chooser, Expander>` 重复选择窗口并调用 ExactOptimizer。Chooser 和 Expander 默认分别为 `RandomRootChooser` 和 `RandomExpander`；可在构造时指定，例如 `LocalOptimizer local(FlopsRootChooser{}, BFSExpander{});`，策略类型自动推导。两者作为 `chooser` 和 `expander` 成员保存，整个调用使用这一组策略。`nested.hpp` 中的 `NestedOptimizer<InnerOptimizer, Builder, LatType>` 选择较大窗口，使用 builder 和 inner optimizer 构造候选，再按原来的随机阈值接受或恢复；窗口选择、trial 和接受逻辑不变。小于等于 16 的连通分量执行一次 exact，仍由程序层决定，不嵌入这些通用 optimizer。
 
-每个 optimizer **自己拥有** `StopCondition stop`。`max_steps` 和 `time_limit_s` 都可选，只设一种或同时设置均可，先达到者停止；`0` 表示不做更新，`std::nullopt` 才表示不限制。运行时的计步和 timer 是每次调用新建的局部状态，不随候选继承。Local 的步数是窗口更新次数，Nested 是外层窗口次数，Forest 是完整子调用次数。NLO 的 inner 也有自己的停止条件；外层在候选 trial 之间检查时间，不打断已开始的 inner 调用。
+每个 optimizer **自己拥有** `StopCondition stop`。`max_steps` 和 `time_limit_s` 都可选，只设一种或同时设置均可，先达到者停止；`0` 表示不做更新，`std::nullopt` 才表示不限制。运行时的计步和 timer 是每次调用新建的局部状态，不随候选继承。Local 的步数是局部求解尝试次数，Nested 是候选尝试次数，Forest 是完整子调用次数，均不要求本次尝试改善树。Nested 的 `steps_run`、`attempts` 和 `NestedProgress::step` 都按候选尝试计数；`windows_run`、`NestedProgress::window` 另外记录外层窗口数，`trial` 表示当前窗口内的第几次尝试。每次候选开始前都检查步数和时间上限，步数用尽时不再补完当前窗口剩余的 trials。NLO 的 inner 自己持有停止条件，已经开始的 inner 调用不会被打断。
 
 `callbacks.output` 和 `callbacks.save` 独立可选，签名为 `void(const Progress&, const Agent<LatType>&, const OptimizerIdentifier&)`。各自的 `output_interval_s`、`save_interval_s` 默认为 0，即每次进度通知；开始和结束强制通知。进度中的 `OptimizerEvent::{start,update,finish}` 区分阶段。调用前修复 cost，保存回调可以直接使用传入 Agent 的 `save_tree`，不要捕获原始输入树或修改正在运行的树。关闭回调不影响接受、备份、恢复及最终 cost 修复。回调只在同步调用期间借用 Agent，不应保留其引用到候选销毁以后。
 
@@ -383,11 +390,11 @@ Forest 有自己的 `callbacks`；候选批次通知使用候选 Agent 和相应
 
 - `cotengra_subtree.hpp`：`CotengraSubtreeOptimizer` 考虑全部内部根，包括只有两个有效叶的窗口；整个输入窗口不超过两个叶时不搜索。选根支持 `random`、`maximum`、`minimum`、`descend`；加权分数使用局部 FLOPs 或输出大小的 `1/weight_power` 次方。展开支持 random/BFS/DFS，遵循 Cotengra 的队列规则。Exact 使用 `randomness=0`。缓存键是窗口叶的逻辑 SSA 节点 ID 集合。重建的中间节点获得新 ID，即使其 tensor 集合不变；选中窗口的根保留 ID。同大小子树按 ID 排序，同权重根按中间节点插入顺序排序。命中后从当前候选表移除该根，实际求解后恢复全部候选。`stop.max_steps` 只计实际求解，不计缓存命中。父候选的 ID、计数器和缓存随复制继承；核对网络、frontier 和整树拓扑后，按后序遍历位置将元数据重新绑定到副本节点。网络、frontier 或树被外部改变后重置上下文；`clear_cache()` 仅清空缓存条目。
 - `cotengra_forest.hpp`：`CotengraForestOptimizer` 默认 8 棵树、10 代（`num_restarts`）、保留一半、窗口大小 10、每个候选最多 100 次求解。每个候选从配置列表分别抽取 search、selection、weight、power，保留的父候选循环复制到下一代；每代只对当代新候选排序。返回最后一代排名最好的树，不用历史最好树替换。`secondary_weight=0.001` 对应 Cotengra 的 FLOPs 加 size/write 次要评分；纯 FLOP 对比设为零。`result.best_cost` 是最后选中候选的 cost，不一定是全程最低 FLOPs。
-- `cotengra_annealing.hpp`：`CotengraAnnealingOptimizer` 使用 `schedule={tstart,tfinal,tsteps,numiter}`。每个温度进行 `numiter` 次 BFS sweep，而不是随机选根的固定步数。能量差为受影响的两次 contraction 的 `log2(new_local_flops)-log2(old_local_flops)`，上坡接受率为 `exp(-delta/T)`。默认从 2 降到 0.05，50 个温度，每个温度 50 次 sweep；单温度取几何中点。允许外积，Agent 必须设 `connected_nodes_only=false`。返回最后链状态，`result.best_cost` 单独记录历史最好值。
+- `cotengra_annealing.hpp`：`CotengraAnnealingOptimizer` 使用 `schedule={tstart,tfinal,tsteps,numiter}`。每个温度进行 `numiter` 次 BFS sweep，而不是随机选根的固定步数。能量差为受影响的两次 contraction 的 `log2(new_local_flops)-log2(old_local_flops)`，上坡接受率为 `exp(-delta/T)`。默认从 2 降到 0.05，50 个温度，每个温度 50 次 sweep；单温度取几何中点。允许外积，Agent 必须设 `require_connected_output=false`。返回最后链状态，`result.best_cost` 单独记录历史最好值。
 
 三者都自带停止条件和输出/保存回调。Forest 回调带候选标识，subtree 回调收到实际候选 Agent。可选时间上限是附加控制：subtree 在选根之间检查，SA 在 rotation 之间检查，Forest 在完整候选调用之间检查；最后一代未完成时保留其已完成候选。设置时间上限不会取消原有次数上限。
 
-当前移植针对普通张量网络、不切片的 FLOP 对比，不包括联合 slicing 或并行调度。Subtree/Forest 要求窗口内各中间子树连通，且 `connected_nodes_only=true`；不连通网络应传入各连通分量的窗口。对照程序不会因为网络小而自动替换成整分量 exact。未覆盖的模式及官方实现的速度测量仍使用官方包。
+当前移植针对普通张量网络、不切片的 FLOP 对比，不包括联合 slicing 或并行调度。Subtree/Forest 要求 true 窗口标签；不连通网络应传入各连通分量的窗口。对照程序不会因为网络小而自动替换成整分量 exact。未覆盖的模式及官方实现的速度测量仍使用官方包。
 
 `source/run_cotengra.cpp` 提供 `cotengra.out`，使用 `algorithm=forest|sa`；示例为 `examples/cotengra_{forest,sa}.option`。`forest_num_restarts` 是种群代数，共用的 `restarts` 才是从同一初始树重复完整搜索。`time_limit_s=0` 关闭可选时间限制，支持共用的 new/load/resume 模式。`.comparison.tsv` 记录初始、返回和历史最好 log10 cost、time-to-best、搜索时间及工作量（SA 的 rotation 尝试数或 Forest 的 exact 求解数），计时不包含初始化。`.csv` 记录当前值和历史最好值；`.tree`/`.snapshot` 保存算法返回状态，`.best.tree` 另存包含初始树在内的全程最低 FLOP 树。多次完整 restart 时，返回文件选各次返回状态中最低的一棵。历史记录不参与接受或候选筛选。
 

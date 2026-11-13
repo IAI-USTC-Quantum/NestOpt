@@ -106,7 +106,7 @@ struct Fixture {
 
 	Fixture() {
 		// Structural window tests deliberately exercise outer-product trees too.
-		tree.agent.set_connected_nodes_only(false);
+		tree.agent.set_require_connected_output(false);
 		PendingTree pending;
 		a = tree.working_lat.at("a").val;
 		b = tree.working_lat.at("b").val;
@@ -368,6 +368,7 @@ void test_build() {
 		require(same_value(connected.tree->val, old_root), "restore after window builder");
 		agent_of(w).validate(w);
 		TestTree disconnected(make_input_network());
+		disconnected.agent.set_require_connected_output(false);
 		disconnected.agent.build_tree(ct::NonPreprocess{}, builder, rand);
 		disconnected.validate();
 		ct::TreeWindow dw(disconnected);
@@ -384,6 +385,7 @@ void test_build() {
 	check_builder(uniform_cluster);
 	check_builder(nestopt::RandomPartitionBuilder{});
 	TestTree exact(make_input_network());
+	exact.agent.set_require_connected_output(false);
 	exact.agent.build_tree(ct::NonPreprocess{}, nestopt::ExactBuilder{}, rand);
 	exact.validate();
 	require(ct::TreeWindow(exact).internal_nodes->size() == 3, "exact builder returns tree, not node key");
@@ -690,6 +692,8 @@ net::Network<double, double> make_bounded_preprocess_network(double p, double q,
 }
 
 void test_bounded_preprocess() {
+	// Keep this two-neighbor test independent of the supported one-neighbor reductions.
+	ct::Preprocess<std::string> bounded({"a1", "a2", "b1", "b2", "c"}, ct::PreprocessMode::bounded);
 	require(ct::preprocess_mode_name(ct::parse_preprocess_mode("none")) == "none" &&
 	            ct::preprocess_mode_name(ct::parse_preprocess_mode("bounded")) == "bounded" &&
 	            ct::preprocess_mode_name(ct::parse_preprocess_mode("aggressive")) == "aggressive",
@@ -701,7 +705,7 @@ void test_bounded_preprocess() {
 		TestTree tree(make_bounded_preprocess_network(8., 4., 2.));
 		auto* a = tree.working_lat.at("a").val;
 		auto* g = tree.working_lat.at("g").val;
-		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		tree.agent.build_tree(bounded,
 		                      ct::RandomBuilder{}, rand);
 		require(tree.working_lat.size() == 6 && tree.working_lat.contains("a") &&
 		            !tree.working_lat.contains("g"),
@@ -716,21 +720,21 @@ void test_bounded_preprocess() {
 	}
 	{
 		TestTree tree(make_bounded_preprocess_network(8., 4., 3.));
-		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		tree.agent.build_tree(bounded,
 		                      ct::RandomBuilder{}, rand);
 		require(tree.working_lat.size() == 7 && tree.preprocessing_summary().contractions == 0,
 		        "bounded preprocessing rejects q times dangling weight greater than p");
 	}
 	{
 		TestTree tree(make_bounded_preprocess_network(8., 4., 2. * (1. + 5e-8)));
-		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		tree.agent.build_tree(bounded,
 		                      ct::RandomBuilder{}, rand);
 		require(tree.working_lat.size() == 6,
 		        "bounded preprocessing accepts roundoff-sized excess within tolerance");
 	}
 	{
 		TestTree tree(make_bounded_preprocess_network(4., 8.));
-		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		tree.agent.build_tree(bounded,
 		                      ct::RandomBuilder{}, rand);
 		require(tree.working_lat.size() == 6 && tree.working_lat.contains("b") &&
 		            !tree.working_lat.contains("g"),
@@ -738,7 +742,7 @@ void test_bounded_preprocess() {
 	}
 	{
 		TestTree tree(make_bounded_preprocess_network(8., 4., 1., true));
-		tree.agent.build_tree(ct::Preprocess<std::string>{ct::PreprocessMode::bounded},
+		tree.agent.build_tree(bounded,
 		                      ct::RandomBuilder{}, rand);
 		require(tree.working_lat.size() == 8 && tree.preprocessing_summary().contractions == 0,
 		        "bounded preprocessing requires exactly two distinct tensor neighbors");
@@ -840,6 +844,7 @@ void test_agent_work_on() {
 	ct::Tree first(make_input_network());
 	ct::Tree second(make_isolated_lat(2));
 	ct::Agent<net::Network<double, double>> agent;
+	agent.set_require_connected_output(false);
 	std::default_random_engine rand(31);
 	require(!agent.has_tree() && !agent.view(), "unbound agent has neither a tree nor a view");
 	expect_logic_error([&] { agent.tree(); });
@@ -1280,7 +1285,7 @@ void check_balance_roots(ct::TreeWindow<net::Network<double, double>>& window, c
 
 void test_balance_roots() {
 	TestTree tree(make_isolated_lat(12));
-	tree.agent.set_connected_nodes_only(false);
+	tree.agent.set_require_connected_output(false);
 	PendingTree pending;
 	const auto& leaves = tree.leaves;
 	auto* left = pending.join(pending.join(leaves[0], leaves[1]), pending.join(leaves[2], leaves[3]));
@@ -1539,7 +1544,7 @@ void test_frontier_membership() {
 void test_window_size_range() {
 	std::default_random_engine rand(43);
 	TestTree tree(make_isolated_lat(100));
-	tree.agent.set_connected_nodes_only(false);
+	tree.agent.set_require_connected_output(false);
 	std::vector<std::string> order;
 	for (const auto& [key, node] : tree.working_lat)
 		order.push_back(key);
@@ -1879,7 +1884,7 @@ void test_window_optimize() {
 	failure.tree.validate();
 
 	TestTree chain(make_input_network());
-	chain.agent.set_connected_nodes_only(false);
+	chain.agent.set_require_connected_output(false);
 	chain.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto outer = chain.global_window();
 	initialize_counts(outer);
@@ -2038,6 +2043,7 @@ void test_fix_cost() {
 
 	// Visit every ancestor, not just the immediate parent of the window root.
 	TestTree chain(make_input_network());
+	chain.agent.set_require_connected_output(false);
 	std::default_random_engine rand(17);
 	chain.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto* ab = chain.tree->left_child->left_child;
@@ -2072,7 +2078,7 @@ void test_incremental_roots() {
 	ct::RandomRootChooser chooser;
 	ct::RandomExpander expander;
 	TestTree tree(make_isolated_lat(32));
-	tree.agent.set_connected_nodes_only(false);
+	tree.agent.set_require_connected_output(false);
 	std::vector<std::string> order;
 	for (const auto& [key, node] : tree.working_lat)
 		order.push_back(key);
@@ -2229,6 +2235,7 @@ void test_window_backup() {
 
 void test_local_window_restore() {
 	TestTree tree(make_input_network());
+	tree.agent.set_require_connected_output(false);
 	std::default_random_engine rand(7);
 	tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto* a = tree.working_lat.at("a").val;
@@ -2304,7 +2311,7 @@ struct ThrowingWindowBuilder {
 
 void test_agent_exception_restore() {
 	TestTree tree(make_input_network());
-	tree.agent.set_connected_nodes_only(false);
+	tree.agent.set_require_connected_output(false);
 	std::default_random_engine rand(907);
 	tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto global = tree.global_window();
@@ -2346,6 +2353,7 @@ void test_agent_exception_restore() {
 
 void test_window_build() {
 	TestTree tree(make_input_network());
+	tree.agent.set_require_connected_output(false);
 	std::default_random_engine rand(27);
 	tree.agent.build_tree(ct::NonPreprocess{}, nestopt::PathBuilder<std::string>({"a", "b", "c", "isolated"}), rand);
 	auto outer = tree.global_window();
@@ -2482,6 +2490,7 @@ void test_random_frontiers() {
 	std::mt19937 rand(19);
 	for (int n = 1; n <= 64; ++n) {
 		TestTree tree(make_isolated_lat(n));
+		tree.agent.set_require_connected_output(false);
 		PendingTree pending;
 		std::vector<ct::TreeNode*> active;
 		for (int i = 0; i < n; ++i)
@@ -2517,7 +2526,7 @@ void test_random_frontiers() {
 
 void test_deep_tree_lifetime() {
 	TestTree tree(make_isolated_lat(10000));
-	tree.agent.set_connected_nodes_only(false);
+	tree.agent.set_require_connected_output(false);
 	PendingTree pending;
 	auto* root = tree.working_lat.at("0").val;
 	for (int i = 1; i < 10000; ++i)
@@ -2556,40 +2565,44 @@ void test_deep_tree_lifetime() {
 
 int main() {
 	try {
-		test_defaults_and_edges();
-		test_network_construction();
-		test_build();
-		test_build_trials();
-		test_exact_builder_contractions();
-		test_preprocess();
-		test_bounded_preprocess();
-		test_windows();
-		test_global_window();
-		test_agent_work_on();
-		test_agent_scopes_and_nested_calls();
-		test_optimizer_lifecycle_hooks();
-		test_agent_cost_queries();
-		test_available_nodes();
-		test_balance_roots();
-		test_coarse_count_recovery();
-		test_optimize_counts_without_candidates();
-		test_unordered_incremental_roots();
-		test_frontier_membership();
-		test_window_size_range();
-		test_expander_buffer_reuse();
-		test_choose_sub_window();
-		test_window_optimize();
-		test_fix_cost();
-		test_incremental_roots();
-		test_window_backup();
-		test_local_window_restore();
-		test_window_build();
-		test_agent_exception_restore();
-		test_invalid_windows();
-		test_reordered_nodes();
-		test_invalid_tree_data();
-		test_random_frontiers();
-		test_deep_tree_lifetime();
+		const auto run = [](const char* name, auto test) {
+			try { test(); }
+			catch (const std::exception& error) { throw std::runtime_error(std::string(name) + ": " + error.what()); }
+		};
+		run("defaults_and_edges", test_defaults_and_edges);
+		run("network_construction", test_network_construction);
+		run("build", test_build);
+		run("build_trials", test_build_trials);
+		run("exact_builder_contractions", test_exact_builder_contractions);
+		run("preprocess", test_preprocess);
+		run("bounded_preprocess", test_bounded_preprocess);
+		run("windows", test_windows);
+		run("global_window", test_global_window);
+		run("agent_work_on", test_agent_work_on);
+		run("agent_scopes_and_nested_calls", test_agent_scopes_and_nested_calls);
+		run("optimizer_lifecycle_hooks", test_optimizer_lifecycle_hooks);
+		run("agent_cost_queries", test_agent_cost_queries);
+		run("available_nodes", test_available_nodes);
+		run("balance_roots", test_balance_roots);
+		run("coarse_count_recovery", test_coarse_count_recovery);
+		run("optimize_counts_without_candidates", test_optimize_counts_without_candidates);
+		run("unordered_incremental_roots", test_unordered_incremental_roots);
+		run("frontier_membership", test_frontier_membership);
+		run("window_size_range", test_window_size_range);
+		run("expander_buffer_reuse", test_expander_buffer_reuse);
+		run("choose_sub_window", test_choose_sub_window);
+		run("window_optimize", test_window_optimize);
+		run("fix_cost", test_fix_cost);
+		run("incremental_roots", test_incremental_roots);
+		run("window_backup", test_window_backup);
+		run("local_window_restore", test_local_window_restore);
+		run("window_build", test_window_build);
+		run("agent_exception_restore", test_agent_exception_restore);
+		run("invalid_windows", test_invalid_windows);
+		run("reordered_nodes", test_reordered_nodes);
+		run("invalid_tree_data", test_invalid_tree_data);
+		run("random_frontiers", test_random_frontiers);
+		run("deep_tree_lifetime", test_deep_tree_lifetime);
 		std::cout << "tree/window tests passed ("
 		          << (ct::cost_domain::is_linear ? "LINEAR" : "LOG") << ")\n";
 	} catch (const std::exception& error) {

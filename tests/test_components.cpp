@@ -3,6 +3,7 @@
 #include "nestopt/reference_optimizer/local.hpp"
 #include "nestopt/reference_optimizer/annealing.hpp"
 #include "nestopt/builders/path.hpp"
+#include "nestopt/optimizers/ordered.hpp"
 #include "nestopt/window/root_choosers/random.hpp"
 
 #include <numeric>
@@ -17,7 +18,9 @@ ct::AnnealingResult run_schedule(ct::Agent<>& agent, ct::TreeWindow<>& window,
     const std::function<void(const ct::AnnealingProgress&)>& observer = {}) {
 	ct::AnnealingOptimizer optimizer;
 	optimizer.schedule = schedule;
-	optimizer.stop.time_limit_s = budget.split({1.}).front().budget();
+	optimizer.schedule.cooling_factor = std::pow(schedule.final_temperature / schedule.initial_temperature, 1. / 999.);
+	optimizer.best_policy = ct::AnnealingBestPolicy::restore;
+	optimizer.stop = {1000, budget.split({1.}).front().budget()};
 	if (observer)
 		optimizer.callbacks.output = [&](const auto& p, const auto&, const auto&) {
 			if (p.event != ct::OptimizerEvent::finish) observer(p);
@@ -87,6 +90,40 @@ struct Inspect : ct::CountedOptimizer {
 		return false;
 	}
 };
+
+struct FreezeFirstPair {
+	template <typename Net, typename Absorb, typename Contract>
+	void run(Net& lat, Absorb&& absorb, Contract&& contract) const {
+		lat.absorb(0, 1, absorb, contract);
+	}
+};
+
+void test_repair_preserves_preprocessing() {
+	for (bool physical_frontier : {false, true}) {
+		ct::Tree tree(ct::TensorNetwork{ct::TensorNetwork::Scale::linear, {2, 3, 5}, {},
+		                              {{0}, {0, 1}, {1, 2}, {2}}});
+		ct::Agent agent;
+		agent.work_on(tree);
+		std::default_random_engine random(15);
+		agent.build_tree(FreezeFirstPair{}, ct::BiPathBuilder<int>{{{0, 3}, {0, 2}}}, random);
+		auto* const frozen = tree.working_lat.at(0).val;
+		const auto copy = *frozen;
+		const auto before = tree.preprocessing_summary();
+		auto window = physical_frontier ? tree.global_window() : tree.preprocessed_window();
+		require(ct::prepare_connected_search(agent, window, random), "preprocessed input was not repaired");
+		require(tree.is_component_separated(), "preprocessed component still contains an outer product");
+		require(tree.working_lat.at(0).val == frozen && frozen->left_child == copy.left_child &&
+		            frozen->right_child == copy.right_child && frozen->val.flat_inds == copy.val.flat_inds &&
+		            frozen->val.this_cost == copy.val.this_cost && frozen->val.contraction_cost == copy.val.contraction_cost,
+		        "repair changed frozen preprocessing");
+		const auto after = tree.preprocessing_summary();
+		require(after.contractions == before.contractions, "repair changed the frozen contraction count");
+		near(after.total_cost, before.total_cost);
+		agent.validate(window);
+		tree.validate();
+		reconstructed(tree.tree, tree.flat_edges);
+	}
+}
 
 void test_binding_and_cost(bool open) {
 	auto tree = initial_tree(open);
@@ -224,12 +261,12 @@ void test_component_exact_costs(bool open, bool nested) {
 	}
 	if (!open)
 		near(ct::cost_domain::to_log(agent.tree_cost()), std::log10(66.));
-	agent.set_connected_nodes_only(false);
+	agent.set_require_connected_output(false);
 	require(!example::use_component_exact(agent, windows[0]), "unrestricted search took the exact shortcut");
 }
 
-void test_mixed_input() {
-	ct::Tree tree(network());
+void test_mixed_input(bool open) {
+	ct::Tree tree(network(open));
 	tree.load_tree({{{0, 3}, {0, 1}, {0, 2}, {0, 4}, {0, 5}, {0, 6}}, {}});
 	const auto before = tree.compact_tree().contractions;
 	rejects([&] { tree.component_roots(); });
@@ -242,13 +279,11 @@ void test_mixed_input() {
 	std::default_random_engine random(1);
 	bool called = false;
 	Inspect inspect{[&](auto&) { called = true; }};
-	rejects([&] { agent.optimize(window, inspect, window.window_cost(), random); });
-	rejects([&] { ct::prepare_connected_search(agent, window, random); });
+	Inspect connected_inspect{[&](auto& current) { current.validate_connected(true); called = true; }};
+	rejects([&] { agent.optimize(window, connected_inspect, window.window_cost(), random); });
 	require(!called && agent.state() == ct::Agent<>::State::idle && !agent.view() &&
 	            tree.compact_tree().contractions == before, "invalid input changed before rejection");
-	agent.set_connected_nodes_only(false);
-	rejects([&] { agent.set_connected_nodes_only(true); });
-	require(!agent.connected_nodes_only(), "failed validation enabled the filter");
+	agent.set_require_connected_output(false);
 	agent.optimize(window, inspect, window.window_cost(), random);
 	require(called && !ct::prepare_connected_search(agent, window, random) &&
 	            tree.compact_tree().contractions == before, "unrestricted mode reordered the input");
@@ -256,6 +291,30 @@ void test_mixed_input() {
 	tree.write(snapshot);
 	auto loaded = ct::Tree<>::read(snapshot);
 	require(!loaded->is_component_separated(), "snapshot changed the input's separation property");
+	const auto leaves = tree.leaves;
+	auto* const root = tree.tree;
+	const std::unordered_set<ct::TreeNode*> pool(window.internal_nodes->begin(), window.internal_nodes->end());
+	const auto saved_random = random;
+	agent.set_require_connected_output(true);
+	require(ct::prepare_connected_search(agent, window, random), "mixed input was not repaired");
+	require(tree.is_component_separated() && tree.component_roots().size() == 3,
+	        "repair did not separate all components");
+	require(tree.tree == root && tree.leaves == leaves &&
+	            pool == std::unordered_set<ct::TreeNode*>(window.internal_nodes->begin(), window.internal_nodes->end()),
+	        "repair replaced the root, leaves or internal node pool");
+	require(random == saved_random, "repair consumed optimizer random numbers");
+	agent.validate(window);
+	tree.validate();
+	reconstructed(tree.tree, tree.flat_edges);
+	const auto repaired = tree.compact_tree().contractions;
+	require(!ct::prepare_connected_search(agent, window, random) && tree.compact_tree().contractions == repaired,
+	        "repeated preparation changed the repaired tree");
+	for (auto& component : tree.component_windows())
+		agent.optimize(component, connected_inspect, component.window_cost(), random);
+	ct::Tree reloaded(network(open));
+	reloaded.load_tree(tree.compact_tree());
+	require(reloaded.is_component_separated(), "repair was lost when loading the saved path");
+	near(reloaded.contraction_cost(), tree.contraction_cost());
 }
 
 void test_separation_definition() {
@@ -278,6 +337,45 @@ void test_separation_definition() {
 	ct::Tree sliced(ct::TensorNetwork{ct::TensorNetwork::Scale::linear, {2, 3}, {}, {{0}, {0, 1}, {1}}});
 	sliced.load_tree({{{0, 1}, {0, 2}}, {{0, std::log10(2.)}}});
 	require(!sliced.is_component_separated(), "slicing hid interleaved component subtrees");
+	ct::Agent agent;
+	std::default_random_engine random(13);
+	agent.work_on(chain);
+	ct::TreeWindow frozen(chain, chain.tree, {chain.tree});
+	const auto before = chain.compact_tree().contractions;
+	rejects([&] { ct::prepare_connected_search(agent, frozen, random); });
+	require(chain.compact_tree().contractions == before, "repair modified a frozen subtree");
+	for (auto* tree : {&chain, &sliced}) {
+		agent.work_on(*tree);
+		auto whole = tree->preprocessed_window();
+		require(ct::prepare_connected_search(agent, whole, random), "internal outer product was not removed");
+		require(tree->is_component_separated(), "connected/sliced input is not separated after repair");
+		agent.validate(whole);
+		reconstructed(tree->tree, tree->flat_edges);
+	}
+}
+
+void test_repaired_top_order() {
+	ct::Tree tree(ct::TensorNetwork{ct::TensorNetwork::Scale::linear, {5, 4, 3, 2, 2, 3, 7, 11}, {},
+	                              {{0, 4}, {0}, {1, 5}, {1}, {2, 6}, {2}, {3, 7}, {3}}});
+	tree.load_tree({{{0, 6}, {0, 4}, {0, 2}, {0, 7}, {0, 5}, {0, 3}, {0, 1}}, {}});
+	ct::Agent agent;
+	agent.work_on(tree);
+	auto whole = tree.preprocessed_window();
+	std::default_random_engine random(4);
+	require(ct::prepare_connected_search(agent, whole, random), "interleaved open components were not repaired");
+	const auto roots = tree.component_roots();
+	require(roots.size() == 4 && tree.is_component_separated(), "open component roots are incorrect");
+	ct::TreeWindow top(tree, tree.tree, roots);
+	std::vector<double> sizes;
+	for (const auto* node : *top.internal_nodes)
+		sizes.push_back(ct::cost_domain::weight_score_to_log(node->val.this_weight));
+	std::sort(sizes.begin(), sizes.end());
+	for (std::size_t i = 0; i < sizes.size(); ++i)
+		near(sizes[i], std::log10(std::array{6., 42., 462.}[i]));
+	near(ct::cost_domain::to_log(agent.tree_cost()), std::log10(575.));
+	agent.validate(whole);
+	reconstructed(tree.tree, tree.flat_edges);
+	require(!ct::prepare_connected_search(agent, whole, random), "repaired output order was not idempotent");
 }
 
 void test_smallest_first_merges() {
@@ -354,7 +452,6 @@ void test_searches() {
 			agent.optimize(windows[0], optimizer, windows[0].window_cost(), random);
 		} else {
 			ct::AnnealingSchedule schedule;
-			schedule.temperature_steps = 4;
 			TIMER::BudgetTimer budget(0.02);
 			const auto result = run_schedule(agent, windows[0], schedule, random, budget);
 			require(result.stats.attempted > 0, "SA performed no updates");
@@ -366,45 +463,43 @@ void test_searches() {
 	}
 }
 
-void test_root_filter() {
+void test_component_windows() {
 	auto tree = initial_tree();
 	ct::Agent agent;
 	agent.work_on(*tree);
 	auto whole = tree->preprocessed_window();
 	const auto roots = tree->component_roots();
 	std::default_random_engine random(15);
-	Inspect check{[&](auto& current) {
-		const auto& available = current.available_nodes(100);
-		require(available.size() == 2 && std::find(available.begin(), available.end(), roots[0]) != available.end() &&
-		            std::find(available.begin(), available.end(), roots[1]) != available.end(),
-		        "large window did not retain both connected roots");
+	for (auto& component : tree->component_windows()) {
+		if (component.leaves->size() < 3) continue;
+		Inspect check{[&](auto& current) {
+		require(current.view()->connected, "component window has a false input tag");
+		const auto& available = current.available_nodes(3);
+		require(available.size() == 1 && available.front() == component.root,
+		        "component search selected a root outside its window");
 		ct::RandomRootChooser chooser;
 		ct::RandomExpander expander;
 		ct::ExactOptimizer exact;
 		exact.randomness = 0.;
-		std::unordered_set<ct::TreeNode*> seen;
 		for (int step = 0; step < 40; ++step) {
-			auto [sub, cost] = current.choose_sub_window(chooser, expander, 100, random);
-			require(current.is_connected(sub.root) && sub.leaves->size() == 3, "selected a disconnected window");
-			require(current.acceptance_root(sub.root) == sub.root, "acceptance includes unrelated components");
-			seen.insert(sub.root);
+			auto [sub, cost] = current.choose_sub_window(chooser, expander, 3, random);
+			require(sub.connected && sub.root == component.root && sub.leaves->size() == 3,
+			        "selected window did not inherit its component tag");
 			current.optimize(sub, exact, cost, random);
 		}
-		require(seen.size() == 2, "whole-tree loop failed to visit both components");
 		current.fix_cost(true);
 	}};
-	agent.optimize(whole, check, whole.window_cost(), random);
-	require(tree->component_roots() == roots, "root filter changed top-level merges");
+		agent.optimize(component, check, component.window_cost(), random);
+	}
+	require(tree->component_roots() == roots, "component search changed top-level merges");
 	reconstructed(tree->tree, tree->flat_edges);
-	agent.set_connected_nodes_only(false);
+	agent.set_require_connected_output(false);
 	Inspect unrestricted{[&](auto& current) {
-		require(current.available_nodes(3).size() == 4 && current.window_root_allowed(tree->tree),
-		        "all-node mode still filters disconnected roots");
-		require(current.acceptance_root(roots[0]) == tree->tree, "unrestricted acceptance is not global");
+		require(current.available_nodes(3).size() == 4, "candidate list still filters disconnected roots");
 	}};
 	agent.optimize(whole, unrestricted, whole.window_cost(), random);
 	ct::ExactOptimizer exact;
-	ct::Rotation3Optimizer sa;
+	ct::AnnealingOptimizer sa;
 	ct::AnnealingSchedule schedule;
 	TIMER::BudgetTimer budget(0.02);
 	ct::ForestOptimizer forest{ct::LocalOptimizer<>{}};
@@ -414,14 +509,13 @@ void test_root_filter() {
 	rejects([&] { run_schedule(agent, whole, schedule, random, budget); });
 	rejects([&] { agent.optimize(whole, forest, whole.window_cost(), random); });
 	schedule.connected = false;
-	schedule.temperature_steps = 2;
 	run_schedule(agent, whole, schedule, random, budget);
 	forest.optimizer.exact.connected = false;
 	forest.optimizer.size = 3;
 	forest.options.num_trees = 2;
 	forest.optimizer.stop.max_steps = 2;
 	forest.callbacks.output = [&](const auto&, const ct::Agent<>& candidate, const auto&) {
-		require(!candidate.connected_nodes_only(), "forest lost the all-node switch");
+		require(!candidate.require_connected_output(), "forest lost the all-node switch");
 	};
 	agent.optimize(whole, forest, whole.window_cost(), random);
 	reconstructed(tree->tree, tree->flat_edges);
@@ -441,6 +535,91 @@ void test_connectivity_is_not_last_merge() {
 	            !agent.is_connected(mixed.tree), "one shared index hid a disconnected descendant");
 }
 
+void test_window_tags() {
+	for (bool repair_parent : {false, true}) {
+		ct::Tree tree(ct::TensorNetwork{ct::TensorNetwork::Scale::linear, {2, 3}, {}, {{0}, {0, 1}, {1}}});
+		tree.load_tree({{{0, 1}, {0, 2}}, {}});
+		ct::Agent agent;
+		agent.work_on(tree);
+		auto outer = tree.global_window(), middle = outer, child = outer;
+		std::default_random_engine random(19);
+		Inspect outer_call{[&](auto& current) {
+			Inspect middle_call{[&](auto& nested) {
+				require(middle.parent == &outer, "missing direct parent pointer");
+				Inspect degrade{[&](auto&) {
+					require(child.parent == &middle && child.connected, "child did not inherit the parent tag");
+					child.connected = false;
+					require(middle.connected && outer.connected, "tag propagated before the child returned");
+				}};
+				nested.optimize(child, degrade, child.window_cost(), random);
+				require(!middle.connected && outer.connected && !child.parent, "child did not degrade just its direct parent");
+				Inspect repair_child{[&](auto& inner) {
+					require(!child.connected, "child of false parent was reclassified from its actual topology");
+					inner.reorder_connected();
+					require(child.connected && !middle.connected && outer.connected, "child repair upgraded an ancestor");
+				}};
+				nested.optimize(child, repair_child, child.window_cost(), random);
+				require(!middle.connected && outer.connected, "true child upgraded its false parent on return");
+				ct::ExactOptimizer exact;
+				ct::OrderedOptimizer ordered;
+				rejects([&] { nested.optimize(child, exact, child.window_cost(), random); });
+				rejects([&] { nested.optimize(child, ordered, child.window_cost(), random); });
+				if (repair_parent) nested.reorder_connected();
+			}};
+			current.optimize(middle, middle_call, middle.window_cost(), random);
+			require(outer.connected == repair_parent && !middle.parent, "parent did not publish its final tag on return");
+		}};
+		agent.optimize(outer, outer_call, outer.window_cost(), random);
+		require(outer.connected && !outer.parent && tree.is_component_separated(), "outermost output was not repaired");
+	}
+	ct::Tree tree(ct::TensorNetwork{ct::TensorNetwork::Scale::linear, {2, 3}, {}, {{0}, {0, 1}, {1}}});
+	tree.load_tree({{{0, 1}, {0, 2}}, {}});
+	ct::Agent agent;
+	agent.work_on(tree);
+	auto outer = tree.global_window(), child = outer;
+	std::default_random_engine random(31);
+	Inspect outer_call{[&](auto& current) {
+		Inspect child_call{[&](auto& nested) {
+			const auto saved = nested.back_up();
+			Inspect same_window{[&](auto&) {
+				child.connected = false;
+				require(child.parent == &outer && outer.connected, "same-window call changed its parent linkage");
+			}};
+			nested.optimize(child, same_window, child.window_cost(), random);
+			require(!child.connected && outer.connected, "same-window return propagated or repaired too early");
+			nested.restore(saved);
+			require(!child.connected, "restoring a backup silently upgraded a false tag");
+			nested.reorder_connected();
+			throw std::runtime_error("test interruption");
+		}};
+		bool interrupted = false;
+		try { current.optimize(child, child_call, child.window_cost(), random); }
+		catch (const std::runtime_error&) { interrupted = true; }
+		require(interrupted && current.view() == &outer && outer.connected && !child.parent,
+		        "exception lost the active view or propagated a stale child tag");
+		ct::ExactOptimizer exact;
+		exact.connected = false;
+		current.optimize(child, exact, child.window_cost(), random);
+		require(!child.connected && !outer.connected, "unrestricted Exact did not publish a false tag");
+		current.reorder_connected();
+		ct::OrderedOptimizer ordered;
+		ordered.connected = false;
+		current.optimize(child, ordered, child.window_cost(), random);
+		require(!child.connected && !outer.connected, "unrestricted Ordered did not publish a false tag");
+	}};
+	agent.optimize(outer, outer_call, outer.window_cost(), random);
+	require(outer.connected && !agent.view(), "outer output requirement was lost after nested calls");
+	agent.set_require_connected_output(false);
+	ct::ExactOptimizer exact;
+	agent.optimize(outer, exact, outer.window_cost(), random);
+	require(outer.connected, "connected optimizer wrongly depends on the global output requirement");
+	exact.connected = false;
+	agent.optimize(outer, exact, outer.window_cost(), random);
+	require(!outer.connected, "disabled output requirement still repaired the tag");
+	ct::OrderedOptimizer ordered;
+	rejects([&] { agent.optimize(outer, ordered, outer.window_cost(), random); });
+}
+
 void test_global_sa_and_forest() {
 	for (bool forest : {false, true}) {
 		auto tree = initial_tree(true);
@@ -456,49 +635,49 @@ void test_global_sa_and_forest() {
 			optimizer.optimizer.stop.max_steps = 8;
 			optimizer.stop = {6, {}};
 			optimizer.callbacks.output = [&](const auto&, const ct::Agent<>& candidate, const auto&) {
-				require(candidate.connected_nodes_only() && !candidate.component_scoped(),
-				        "forest is not using whole-tree filtered search");
+				require(candidate.require_connected_output(), "forest lost the output requirement");
 			};
-			agent.optimize(whole, optimizer, whole.window_cost(), random);
+			for (auto& component : tree->component_windows())
+				agent.optimize(component, optimizer, component.window_cost(), random);
 		} else {
-			ct::Rotation3Optimizer sa;
-			sa.temperature = 0.;
+			ct::AnnealingOptimizer sa;
+			sa.schedule.initial_temperature = sa.schedule.final_temperature = 0.;
 			sa.stop.max_steps = 1000;
 			sa.callbacks.output = [&](const auto&, const auto&, const auto&) {
 				require(tree->component_roots() == roots, "SA checked lower instead of upper");
+				for (auto* node : *whole.internal_nodes)
+					require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node, tree->flat_edges),
+					        "connected rotation kept an incorrect connectivity cache");
 			};
-			agent.optimize(whole, sa, whole.window_cost(), random);
-			require(sa.stats.accepted > 0 && sa.stats.proposed < sa.stats.attempted,
-			        "SA did not optimize components with fixed outer products above them");
+			for (auto& component : tree->component_windows())
+				agent.optimize(component, sa, component.window_cost(), random);
 		}
 		require(tree->component_roots() == roots, "whole-tree search changed fixed component merges");
 		reconstructed(tree->tree, tree->flat_edges);
 	}
-	// With outer products allowed, the root filter alone must protect the boundary.
+	// Allow internal outer products, then restore each component before the next call.
 	auto tree = initial_tree();
 	ct::Agent agent;
 	agent.work_on(*tree);
 	auto whole = tree->preprocessed_window();
 	const auto roots = tree->component_roots();
-	ct::Rotation3Optimizer sa;
-	sa.connected = false;
+	ct::AnnealingOptimizer sa;
+	sa.schedule.connected = false;
 	sa.stop.max_steps = 1000;
-	sa.temperature = 1e6;
+	sa.schedule.initial_temperature = sa.schedule.final_temperature = 1e6;
 	sa.callbacks.output = [&](const auto&, const auto&, const auto&) {
 		require(tree->component_roots() == roots, "upper root filtering allowed a cross-component rotation");
 		for (auto* node : *whole.internal_nodes)
 			require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node, tree->flat_edges), "rotation kept stale connectivity");
 	};
 	std::default_random_engine random(29);
-	agent.optimize(whole, sa, whole.window_cost(), random);
+	for (auto& component : tree->component_windows())
+		agent.optimize(component, sa, component.window_cost(), random);
 	// Cache must also track changing lower tensor sets and restored paths.
 	for (auto* node : *whole.internal_nodes)
 		require(agent.is_connected(node) == ct::connected_tensor_subnetwork(node, tree->flat_edges), "stale connectivity cache");
-	if (!tree->is_component_separated()) {
-		const auto path = tree->compact_tree().contractions;
-		rejects([&] { ct::prepare_connected_search(agent, whole, random); });
-		require(tree->compact_tree().contractions == path, "finish silently repaired an invalid component");
-	}
+	require(tree->is_component_separated(), "SA did not restore connected component interiors");
+	reconstructed(tree->tree, tree->flat_edges);
 }
 
 void test_cross_component_improvement() {
@@ -510,19 +689,20 @@ void test_cross_component_improvement() {
 	auto window = tree.preprocessed_window();
 	const auto initial = agent.back_up(window);
 	near(ct::cost_domain::to_log(agent.tree_cost()), std::log10(30002.));
-	ct::Rotation3Optimizer sa;
-	sa.temperature = 0.;
+	ct::AnnealingOptimizer sa;
+	sa.schedule.initial_temperature = sa.schedule.final_temperature = 0.;
 	sa.stop.max_steps = 500;
 	std::default_random_engine random(9);
-	agent.optimize(window, sa, window.window_cost(), random);
-	require(sa.stats.proposed == 0, "filtered SA crossed two two-tensor components");
-	agent.set_connected_nodes_only(false);
-	sa.connected = false;
+	for (auto& component : tree.component_windows())
+		agent.optimize(component, sa, component.window_cost(), random);
+	require(sa.result.stats.proposed == 0, "filtered SA crossed two two-tensor components");
+	agent.set_require_connected_output(false);
+	sa.schedule.connected = false;
 	agent.optimize(window, sa, window.window_cost(), random);
 	near(ct::cost_domain::to_log(agent.tree_cost()), std::log10(20202.));
 	reconstructed(tree.tree, tree.flat_edges);
 	agent.restore(window, initial);
-	agent.set_connected_nodes_only(true);
+	agent.set_require_connected_output(true);
 	require(!agent.is_connected(tree.tree) && agent.is_connected(tree.tree->left_child) &&
 	            agent.is_connected(tree.tree->right_child), "restore left stale connectivity");
 }
@@ -534,15 +714,19 @@ int main() {
 		test_binding_and_cost(false);
 		test_binding_and_cost(true);
 		test_preprocessing_and_slicing();
+		test_repair_preserves_preprocessing();
 		for (bool open : {false, true})
 			for (bool nested : {false, true})
 				test_component_exact_costs(open, nested);
-		test_mixed_input();
+		test_mixed_input(false);
+		test_mixed_input(true);
 		test_separation_definition();
 		test_smallest_first_merges();
+		test_repaired_top_order();
 		test_searches();
-		test_root_filter();
+		test_component_windows();
 		test_connectivity_is_not_last_merge();
+		test_window_tags();
 		test_global_sa_and_forest();
 		test_cross_component_improvement();
 		std::cout << "Connected-component tests passed.\n";

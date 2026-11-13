@@ -56,7 +56,7 @@ The supplied configuration uses LO(16): a target window size of 16 and 10,000 op
 
 `two_level.out` selects a larger outer window and optimizes it through many small inner-window updates. Each outer trial starts from a random rebuild of that window; the result is accepted or the previous tree is restored.
 
-The supplied configuration uses NLO(100,6): 1,000 outer steps with target window size 100, and 25,000 inner LO(6) steps per trial, with up to 5 trials per outer window.
+The supplied configuration uses NLO(100,6): 1,000 candidate attempts with target window size 100, and 25,000 inner LO(6) steps per attempt, with up to 5 attempts per outer window. Accepted and rejected candidates both count as one step. The budget can end partway through a window's trials.
 
 ```sh
 ./build-profile/two_level.out examples/two_level.option
@@ -72,38 +72,43 @@ Both examples use aggressive preprocessing by default for new runs and optimize 
 ./build-profile/simulated_annealing.out examples/simulated_annealing.option
 ```
 
-Individual rotations remain direct kernel calls. `Rotation3Optimizer` in `optimizers/rotation3.hpp` runs one fixed-temperature batch; `AnnealingOptimizer` in `reference_optimizer/annealing.hpp` owns the complete cooling schedule, both run modes, and best-tree restoration. `source/run_simulated_annealing.cpp` configures and invokes the complete optimizer directly. New SA runs default to `preprocess=none`. The same `mode=load` and `mode=resume` options allow comparisons from a saved initial tree.
+Individual rotations remain direct kernel calls. `AnnealingOptimizer` in `reference_optimizer/annealing.hpp` runs one temperature segment, configured by its initial/final temperatures and per-attempt `cooling_factor`. Equal endpoints give a fixed-temperature run. The program composes three calls: hot warmup, cooling, and a final-temperature hold, continuing the same live tree and RNG across stages. New SA runs default to `preprocess=none`. The same `mode=load` and `mode=resume` options allow comparisons from a saved initial tree.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `sa_mode` | `fixed_temperature_count`: fixed temperature count with equal time shares; `fixed_steps_per_temperature`: fixed attempts per temperature until the total budget expires | `fixed_temperature_count` |
-| `sa_initial_temperature` | First temperature, in log10-cost energy units | 0.1 |
-| `sa_final_temperature` | `fixed_temperature_count` mode: last temperature, positive and no greater than the first | 0.0001 |
-| `sa_temperature_steps` | `fixed_temperature_count` mode: number of temperatures; one uses the initial temperature | 100 |
-| `sa_updates_per_temperature` | `fixed_steps_per_temperature` mode: positive attempt count per temperature, including rejected attempts | 1000 |
-| `sa_cooling_factor` | `fixed_steps_per_temperature` mode: multiply temperature by this factor after each complete batch; strictly between 0 and 1 | 0.95 |
-| `time_limit_s` | Positive search-time budget per run, in seconds | Required |
+| `sa_initial_temperature` | Temperature on the first attempt, in log10-cost energy units | 0.1 |
+| `sa_final_temperature` | Final-temperature floor; `0 < final <= initial`, or both endpoints zero | 0.0001 |
+| `sa_total_steps` | Total rotation attempts per run, including rejected and invalid moves | 100000 |
+| `sa_warmup_steps` | Initial attempts held at the highest temperature, included in the total | 0 |
+| `sa_hold_steps` | Attempts held at the final temperature after cooling, included in the total | 0 |
+| `sa_energy` | Metropolis score: log10 of global (active-region) FLOPs or of the two changed merge FLOPs (`local`) | global |
+| `sa_return_state` | `best`: track all stages and restore the best at the end; `terminal`: no best tracking or backups | best |
+| `sa_output` | Enable progress output | 1 |
+| `log_interval_steps` | If positive, sample every N attempts within each stage instead of by elapsed time; endpoints are also recorded | 0 |
+| `sa_save_interval_s` | Periodically overwrite the live `.checkpoint.tree`; 0 disables periodic saves | 0 |
+| `sa_save_phase_trees` | Save live `.warm.tree`, `.cool.tree`, `.hold.tree` for completed stages and `.terminal.tree` at the end, before best restoration | 0 |
+| `time_limit_s` | Optional time limit in seconds; zero lets the schedule finish | 0 |
 | `sa_connected` | Require shared indices in both new local contractions | 1 |
 
-In `fixed_temperature_count` mode, the component's remaining budget is split equally across `sa_temperature_steps` temperatures between the configured endpoints. Each temperature uses its own time share, without a per-temperature attempt limit. In `fixed_steps_per_temperature` mode, each temperature runs `sa_updates_per_temperature` attempts, then cools by `sa_cooling_factor`. There is no preset temperature count or final-temperature cutoff in this mode: `sa_temperature_steps` and `sa_final_temperature` are unused, and the shared component deadline can interrupt the last batch. Both modes continue from each batch's final state and restore the best tree found over the entire search.
+Cooling receives `sa_total_steps - sa_warmup_steps - sa_hold_steps` attempts. With no warmup it includes both temperature endpoints; a single cooling attempt uses the initial temperature. With warmup it starts one cooling increment below the initial temperature. The last stage keeps running at the final temperature. Zero-length stages are skipped. A time limit may interrupt any stage without rescaling it. Attempts in each stage are allocated separately among iterative components using the usual size-squared weighting and uniform floor; exact or trivial components need none. The default restores the best full active-window FLOPs only after all stages. `terminal` disables best tracking and, with local energy, defers aggregate-cache repair until output, saving or return.
 
-A resumed program starts a new schedule and RNG stream from the saved tree and configured seed. SA records each temperature's `start` and `temperature_end` plus periodic samples controlled by `log_interval_s`; each run's final `best` row is its returned tree. An additional `.annealing.tsv` reports initial/best costs, attempted/proposed/accepted updates, uphill acceptances, best step, search time and time-to-best for each run. Timed runs can perform different numbers of updates even with the same seed. These default parameters are an example, not a tuned benchmark configuration.
+Resuming starts a new schedule from the saved tree. The CSV records the start, periodic samples and the selected `best` or `terminal` state. Its `step` is local to the component and `total_steps` counts attempts since the start of the run. The `.annealing.tsv` summary records initial/best/final costs, attempted/proposed/accepted rotations, uphill acceptances, best step, search time, time-to-best and selected-state policy; untracked best costs are `nan`. Output and saving are independent; disabling progress does not disable final result files. The defaults are examples, not tuned benchmark settings.
 
 ### Disconnected Networks
 
-With `connected_nodes_only l 1` (default), all four programs optimize connected components separately using the same Agent. Input must be a **component-separated contraction tree**: each component occupies a complete subtree containing only connected contractions, with outer products confined to the top. Invalid input is rejected before search. Window sizes are capped by the current component's working-frontier size.
+With `require_connected_output l 1` (default), all four programs prepare the input as a **component-separated contraction tree** before optimizing its connected components separately using the same Agent. Internal outer products are removed so that each component occupies a complete subtree containing only connected contractions; unavoidable cross-component outer products remain at the top. Preparation is deterministic and does not consume optimizer random numbers. Window sizes are capped by the current component's working-frontier size.
 
-`connected_nodes_only l 0` retains a whole-tree search without component allocation or top normalization. It requires `exact_connected l 0` for LO/NLO, `sa_connected l 0` for SA, or `forest_connected l 0` for forest; conflicting settings raise an error.
+`require_connected_output l 0` retains a whole-tree search without component allocation or mandatory output repair. Each optimizer's `connected` option is checked against its current window tag, not this output policy. A connected optimizer requires a true tag; an unrestricted optimizer may leave a false tag. With the output requirement enabled, the outermost call repairs its window before returning. Nested calls may temporarily contain outer products.
 
-Before the initial search snapshot, filtered mode joins component outputs smallest-first by tensor element count, including dangling indices. Component interiors are unchanged; the top is then fixed during search. Components of size 3 through 16 use one whole-component exact update with zero randomness instead of LO, NLO, SA, or Forest iterations; larger components retain the selected search. The exact update repairs component and ancestor cost caches before reporting. `TIMER::BudgetTimer` splits `time_limit_s` between components using `rho/K + (1-rho)*size_i^2/sum(size_j^2)`, where `rho=component_floor_fraction` defaults to 0.1. Here size is the number of working-frontier tensors, not output elements; components of size 1 or 2 need no search and receive no budget. Each timer starts when its component begins. Existing iteration caps remain active; zero steps or an already exhausted budget skip the update, and time limits do not interrupt an exact solve. `.components.tsv` records the selected method, allocations and actual elapsed times; CSV rows include `component`, with full-tree costs and elapsed time from the start of the current run.
+Before the initial cost and search snapshot are recorded, filtered mode joins component outputs smallest-first by tensor element count, including dangling indices: merge the two smallest outputs, then reinsert their product. Already component-separated interiors are unchanged; the top is then fixed during search. Components of size 3 through 16 use one whole-component exact update with zero randomness instead of LO, NLO, SA, or Forest iterations; larger components retain the selected search. The exact update repairs component and ancestor cost caches before reporting. `TIMER::BudgetTimer` splits `time_limit_s` between components using `rho/K + (1-rho)*size_i^2/sum(size_j^2)`, where `rho=component_floor_fraction` defaults to 0.1. Here size is the number of working-frontier tensors, not output elements; components of size 1 or 2 need no search and receive no budget. Each timer starts when its component begins. Existing iteration caps remain active; zero steps or an already exhausted budget skip the update, and time limits do not interrupt an exact solve. `.components.tsv` records the selected method, allocations and actual elapsed times; CSV rows include `component`, with full-tree costs and elapsed time from the start of the current run.
 
-With root filtering enabled, NLO acceptance and SA's `log10(cost)` energy use the largest connected ancestor of the selected root within the active window. Under a whole-tree view, this is the component cost, including frozen preprocessing. With filtering disabled, they use the active whole-tree cost. Logs, final results and restart selection always use full-tree cost; NLO's `before_acceptance_cost_log10` and `proposed_acceptance_cost_log10` additionally show the acceptance objective for local trials. Loading itself preserves the input order; interleaved orders can be searched in all-node mode. Slicing invalidates cached connectivity and may require a new component-separated tree before filtered search can resume. Keep the optimizer's default `connected=true` to preserve connected component interiors; if an unrestricted optimizer introduces an internal outer product, the next structure check rejects it.
+With root filtering enabled, NLO acceptance and SA's `log10(cost)` energy use the largest connected ancestor of the selected root within the active window. Under a whole-tree view, this is the component cost, including frozen preprocessing. With filtering disabled, they use the active whole-tree cost. Logs, final results and restart selection always use full-tree cost; NLO's `before_acceptance_cost_log10` and `proposed_acceptance_cost_log10` additionally show the acceptance objective for local trials. Library loading itself preserves the input order; programs call `prepare_connected_search` afterwards, including on resume. Library callers should also prepare the tree after slicing if its components change. Frozen frontier subtrees are not unfolded: an outer product hidden inside one is reported as an error. Keep the optimizer's default `connected=true` to preserve connected component interiors during search.
 
 ### Shared Restart Policy
 
 All four programs support `restarts`, independently of the optimizer. It counts **additional complete searches**: `restarts i 0` runs once, and `restarts i 2` runs three times. Initialization happens once. Each restart restores that same input tree, preserves preprocessing and slicing, and continues the seeded random stream without reseeding. It does not rerun the builder or continue from the previous result. The program exports the lowest-cost result across the complete searches, retaining the first on a tie.
 
-Each restart repeats all component searches from the same prepared tree. Iteration caps and the SA schedule apply independently to each component; `time_limit_s` is the total allocation per restart. Zero disables the time limit for LO and NLO; SA and Forest require a positive budget. `.restarts.tsv` records full-tree initial/final/best costs and per-run/cumulative elapsed time, excluding initialization. The exported tree is the best complete run, not necessarily the last one.
+Each restart repeats all component searches from the same prepared tree. Each restart receives a fresh step budget. `time_limit_s` is the total time allocation per restart. Zero disables the time limit for LO, NLO and SA; Forest requires a positive budget. `.restarts.tsv` records full-tree initial/final/best costs and per-run/cumulative elapsed time, excluding initialization. The exported tree is the best complete run, not necessarily the last one.
 
 ### Forest Reconfiguration
 
@@ -205,14 +210,14 @@ Shared options:
 | `step_0` | One-level steps, or inner steps per two-level trial | 10000 for one-level; 25000 for two-level |
 | `randomness` | Randomness used by the exact solver | 0.01 |
 | `exact_connected` | Require connected contractions in the exact solver | 1 |
-| `connected_nodes_only` | Require a component-separated tree, prepare the top, then search components separately; 0 uses unrestricted whole-tree search | 1 |
+| `require_connected_output` | Require a component-separated tree, prepare the top, then search components separately; 0 uses unrestricted whole-tree search | 1 |
 | `preprocess` | Preprocessing mode for a new run: `none`, `bounded`, or `aggressive` | `aggressive` for LO/NLO; `none` for SA/Forest |
-| `time_limit_s` | Total optimization time allocation per restart, in seconds; SA and Forest require a positive value, LO/NLO use 0 for no time limit | 0 |
+| `time_limit_s` | Total optimization time allocation per restart, in seconds; Forest requires a positive value; LO, NLO and SA use 0 for no time limit | 0 |
 | `component_floor_fraction` | Fraction of time shared uniformly among searchable components; the rest is size-squared weighted | 0.1 |
 
-`none` leaves the input network unchanged. `aggressive` is the historical tensor-size reduction heuristic. `bounded` only contracts a tensor with exactly two distinct tensor neighbors. If the bond products to the target and other neighbor are $p$ and $q$, and the tensor's dangling-leg product is $o$, the contraction is allowed when $q o \le p$, up to a small floating-point tolerance. In the dense-FLOP model, each such fixed contraction bounds the possible increase of the globally optimal total cost by that contraction's own cost; it does not preserve the unconstrained optimum.
+`none` leaves the input network unchanged. `aggressive` is the historical tensor-size reduction heuristic. `bounded` contracts tensors with one or two distinct tensor neighbors. If the bond products to the target and other neighbor are $p$ and $q$, and the tensor's dangling-leg product is $o$, the contraction is allowed when $q o \le p$, up to a small floating-point tolerance. With only one neighbor, $q=1$, so the condition is $o\le p$; this includes initial-state tensors with no dangling legs. A dimension-one bond alone does not qualify as a connected absorption. In the dense-FLOP model, each such fixed contraction bounds the possible increase of the globally optimal total cost by that contraction's own cost; it does not preserve the unconstrained optimum.
 
-For example, `builder a rcc` and `build_trials i 8` build eight RCC candidates after one preprocessing pass. The four RCC parameters are used only with `builder=rcc`. These options affect only initialization in `mode=new`, not `load`, `resume`, inner random rebuilds, or `optimizer_trial`. All five programs share parameter parsing, common validation, tree initialization/loading, the restart policy, and result-file output in [run_common.hpp](source/run_common.hpp). Their optimizer-specific parameters, optimization loops, and curve formats remain in their respective `.cpp` files. `size_0`, `step_0`, `randomness`, and `exact_connected` apply only to LO/NLO; SA uses its selected cooling mode above, and Forest uses its own local-solve settings.
+For example, `builder a rcc` and `build_trials i 8` build eight RCC candidates after one preprocessing pass. The four RCC parameters are used only with `builder=rcc`. These options affect only initialization in `mode=new`, not `load`, `resume`, inner random rebuilds, or `optimizer_trial`. All five programs share parameter parsing, common validation, tree initialization/loading, the restart policy, and result-file output in [run_common.hpp](source/run_common.hpp). Their optimizer-specific parameters, optimization loops, and curve formats remain in their respective `.cpp` files. `size_0`, `step_0`, `randomness`, and `exact_connected` apply only to LO/NLO; SA uses the per-attempt schedule above, and Forest uses its own local-solve settings.
 
 `builder a greedy` uses the [Cotengra Greedy scoring convention](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html): `s = S_AB / greedy_costmod - greedy_costmod * (S_A + S_B)`, where `S` counts tensor elements, including dangling legs. At zero temperature it selects a minimum-score connected pair. At positive temperature it uses `sign(s) * ln(abs(s)) - greedy_temperature * Gumbel`, with the zero-score term defined as 0. Each candidate retains its perturbation until an endpoint is merged; this is not fresh softmax sampling over all pairs at every step. Following cotengrust 0.2.1, parallel bonds generate separate initial candidates, but a newly formed tensor adds one candidate per distinct neighbor. Dimension-one bonds do not connect search components; the source network and its cost accounting are preserved. Component outputs are joined smallest-first. No general preprocessing is performed inside the builder; use `simplify=False` in the official baseline.
 
@@ -230,11 +235,11 @@ Additional options:
 | --- | --- | --- | --- |
 | `log_interval_s` | One-level, SA and Forest | Seconds between periodic curve records | 0.1 |
 | `size_1` | Two-level | Outer window size, at least `size_0` | 100 |
-| `step_1` | Two-level | Number of outer steps | 1000 |
+| `step_1` | Two-level | Total candidate attempts, including rejected candidates | 1000 |
 | `optimizer_trial` | Two-level | Maximum trials per outer window | 5 |
 | `accept_randomness` | Two-level | Randomness used by outer linear acceptance | 0.01 |
 
-The one-level example records the initial state, then the first completed step in each `log_interval_s` period, and always the final step. Missed periods are not replayed. The time limit is checked after each complete one-level step or two-level outer step, so a run may exceed it by one update. Exact-solver cost grows rapidly with window size; increasing `size_0` can substantially increase runtime.
+The one-level example records the initial state, then the first completed step in each `log_interval_s` period, and always the final step. Missed periods are not replayed. Two-level CSV columns `step`, `window`, and `trial` record cumulative candidate attempts, the current outer-window number, and the attempt within that window. NLO checks its step and time limits before each candidate, without interrupting the inner optimizer. A time limit can therefore be exceeded by one in-flight candidate. Exact-solver cost grows rapidly with window size; increasing `size_0` can substantially increase runtime.
 
 ### Results and Continued Runs
 
@@ -320,13 +325,13 @@ For whole-tree optimization with connected window roots, use:
 #include "nestopt/component_search.hpp"
 
 agent.work_on(tree);
-agent.set_connected_nodes_only(true);
+agent.set_require_connected_output(true);
 auto window = tree.preprocessed_window();
 ct::prepare_connected_search(agent, window, rand);
 agent.optimize(window, optimizer, window.window_cost(), rand);
 ```
 
-The optimizer selects roots through `Agent::choose_sub_window`, or checks `agent.window_root_allowed(root)` in its own sampler; SA checks `upper`. The programs use `tree.component_windows()` and `work_on(tree, component_root)` to search each component with its allocated timer.
+`window.connected` means that every contraction above its opaque frontier is connected. Children inherit the parent's tag conservatively and can only degrade the direct parent on return; repair improves only the current window. Candidate roots are selected by size, without per-node connectivity caching or filtering. The programs use `tree.component_windows()` and `work_on(tree, component_root)` to search each component with its allocated timer.
 
 Load through `Tree<>::read(input)` or `tree.load_tree(compact)`, then bind with `work_on(tree)`. `Agent::load_tree` has been removed. Snapshot reads preserve saved caches; `tree.fix_cost()` repairs cumulative costs and peak sizes before optimization.
 
