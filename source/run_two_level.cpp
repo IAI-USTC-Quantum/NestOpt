@@ -17,13 +17,15 @@ namespace {
 OPTION::Option read_options(const char* path) {
 	auto option = example::read_options(path, {
 	    {"size_0", 6}, {"step_0", 25000}, {"size_1", 100}, {"step_1", 1000}, {"optimizer_trial", 5},
-	    {"save_interval_steps", 1000},
+	    {"save_interval_steps", 1000}, {"log_interval_steps", 1}, {"log_interval_s", 0.},
 	    {"accept_randomness", 0.01}, {"preprocess", std::string("aggressive")}});
 	if (option.get<int>("size_1") < option.get<int>("size_0"))
 		throw std::invalid_argument("size_1 must be at least size_0");
 	if (option.get<int>("step_1") < 0 || option.get<int>("optimizer_trial") < 1)
 		throw std::invalid_argument("step_1 must be nonnegative; optimizer_trial must be positive");
-	example::validate_nonnegative(option, {"accept_randomness"});
+	example::validate_nonnegative(option, {"accept_randomness", "log_interval_s"});
+	if (option.get<int>("log_interval_steps") <= 0)
+		throw std::invalid_argument("log_interval_steps must be positive");
 	if (option.get<int>("save_interval_steps") <= 0)
 		throw std::invalid_argument("save_interval_steps must be positive");
 	return option;
@@ -41,11 +43,12 @@ example::Result run(const OPTION::Option& option, example::history::Writer& curv
 	ct::prepare_connected_search(agent, window, rand);
 	auto summary = example::output_file(option.get<std::string>("output_prefix") + ".restarts.tsv");
 	auto components = example::component_summary(option);
+	example::BestRecorder best(option.get<std::string>("output_prefix"));
 	example::run_restarts(agent, window, option.get<int>("restarts"), summary, [&](std::size_t run) {
 		const auto start = std::chrono::steady_clock::now();
 		example::run_components(agent, window, option, run, components,
 		    [&](ct::TreeWindow<>& scope, std::size_t component, TIMER::BudgetTimer& timer) {
-			example::SearchRecorder recorder(option, curve, scope, agent, run, component, start);
+			example::SearchRecorder recorder(option, curve, best, scope, agent, run, component, start);
 			ct::NestedOptimizer outer;
 			outer.size = option.get<int>("size_1");
 			outer.stop = {static_cast<std::size_t>(option.get<int>("step_1")), timer.split({1.}).front().budget()};

@@ -23,7 +23,7 @@ function(run_example name expected_steps options)
 	endif()
 endfunction()
 
-# Binary history retains every step so best_step always points to a saved row.
+# Binary history retains every attempt by default.
 run_example(fresh 47 "mode a new\ntensor_file a ${TENSOR}\nstep_0 i 47\npreprocess a aggressive\n")
 file(STRINGS "${WORK}/fresh.csv" rows)
 list(LENGTH rows count)
@@ -125,7 +125,8 @@ if(NOT result EQUAL 0)
 endif()
 
 foreach(bad IN ITEMS "mode a invalid" "step_0 i nope" "step_0 d 5" "step_0 i -1" "size_0 i 2"
-	"size_0 i 31" "log_interval_s d -1" "log_interval_s i 1" "log_interval_s d 1"
+	"size_0 i 31" "log_interval_s d -1" "log_interval_s i 1"
+	"log_interval_steps i 0" "log_interval_steps i -1" "log_interval_steps d 2"
 	"save_interval_steps i 0" "save_interval_steps i -1" "save_interval_steps d 2"
 	"randomness d -0.1" "time_limit_s d -1" "seed i -1" "size_1 i 100" "accept_randomness d 0.1" "seed i 4oops"
 	"builder a invalid" "build_trials i 0" "build_trials d 2" "max_cluster_size i 0"

@@ -18,11 +18,12 @@ namespace {
 
 OPTION::Option read_options(const char* path) {
 	auto option = example::read_options(path, {
-	    {"size_0", 16}, {"step_0", 10000}, {"log_interval_s", 0.}, {"save_interval_steps", 10000},
+	    {"size_0", 16}, {"step_0", 10000}, {"log_interval_s", 0.}, {"log_interval_steps", 1},
+	    {"save_interval_steps", 10000},
 	    {"preprocess", std::string("aggressive")}});
 	example::validate_nonnegative(option, {"log_interval_s"});
-	if (option.get<double>("log_interval_s") != 0.)
-		throw std::invalid_argument("binary history records every step; log_interval_s must be zero");
+	if (option.get<int>("log_interval_steps") <= 0)
+		throw std::invalid_argument("log_interval_steps must be positive");
 	if (option.get<int>("save_interval_steps") <= 0)
 		throw std::invalid_argument("save_interval_steps must be positive");
 	return option;
@@ -38,17 +39,18 @@ example::Result run(const OPTION::Option& option, example::history::Writer& curv
 	ct::prepare_connected_search(agent, window, rand);
 	auto summary = example::output_file(option.get<std::string>("output_prefix") + ".restarts.tsv");
 	auto components = example::component_summary(option);
+	example::BestRecorder best(option.get<std::string>("output_prefix"));
 	example::run_restarts(agent, window, option.get<int>("restarts"), summary, [&](std::size_t run) {
 		const auto start = std::chrono::steady_clock::now();
 		example::run_components(agent, window, option, run, components,
 		    [&](ct::TreeWindow<>& scope, std::size_t component, TIMER::BudgetTimer& timer) {
-			example::SearchRecorder recorder(option, curve, scope, agent, run, component, start);
+			example::SearchRecorder recorder(option, curve, best, scope, agent, run, component, start);
 			ct::LocalOptimizer optimizer;
 			optimizer.size = option.get<int>("size_0");
 			optimizer.stop = {static_cast<std::size_t>(option.get<int>("step_0")), timer.split({1.}).front().budget()};
 			optimizer.exact.randomness = option.get<double>("randomness");
 			optimizer.exact.connected = option.get<bool>("exact_connected");
-			// Every state is needed to recover the best cost and weight by best_step.
+			// Track best every update, independently of trajectory sampling.
 			optimizer.callbacks.output_interval_s = 0.;
 			std::optional<std::size_t> last_written;
 			optimizer.callbacks.output = [&](const ct::LocalProgress& p, const ct::Agent<>& current, const auto&) {

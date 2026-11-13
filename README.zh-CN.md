@@ -237,13 +237,14 @@ preprocess           a aggressive
 
 | 参数 | 适用程序 | 含义 | 默认值 |
 | --- | --- | --- | --- |
-| `log_interval_s` | 单层、SA 及 Forest | 曲线周期采样的间隔，单位秒 | 0.1 |
+| `log_interval_s` | LO、NLO、SA 及 Forest | 曲线记录的最短时间间隔，单位秒 | LO/NLO 为 0，其余为 0.1 |
+| `log_interval_steps` | LO 和 NLO | 每 N 次候选尝试采样；best 仍在每次更新时跟踪 | 1 |
 | `size_1` | 两层 | 外层窗口大小，不小于 `size_0` | 100 |
 | `step_1` | 两层 | 候选尝试总次数，包括被拒绝的候选 | 1000 |
 | `optimizer_trial` | 两层 | 每个外层窗口最多尝试几次 | 5 |
 | `accept_randomness` | 两层 | 外层 linear accept 使用的随机量 | 0.01 |
 
-单层程序先记录初始状态，之后在每个 `log_interval_s` 周期内第一次完成优化步骤时输出，最后一步始终输出，错过的周期不补发。两层 CSV 的 `step`、`window`、`trial` 分别记录累计候选尝试数、当前外层窗口编号和窗口内的第几次尝试。NLO 在每个候选开始前检查步数和时间上限，不中断已经开始的内层优化，因此时间上限最多超出一个正在计算的候选。精确求解的计算量随窗口大小迅速增长，增大 `size_0` 可能显著增加用时。
+LO 和 NLO 默认记录每次候选尝试，包括拒绝的候选；开启间隔采样时也始终记录初始和最终状态。二进制记录显式保存尝试数、当前 cost、weight、累计时间及是否接受；NLO 额外保存窗口号，以及接受前的 cost（接受时）或候选 cost（拒绝时）。逐步记录不含 best 字段，独立的 `.best.tsv` 只保留最新的双精度 best 数值、遇到它的 `best_attempt` 和时间，不额外保存树。读取工具和采样设置见[二进制格式说明](docs/output_format.md)。NLO 在每个候选开始前检查步数和时间上限，不中断已经开始的内层优化，因此时间上限最多超出一个正在计算的候选。精确求解的计算量随窗口大小迅速增长，增大 `size_0` 可能显著增加用时。
 
 ### 输出和续算
 
@@ -253,7 +254,9 @@ preprocess           a aggressive
 | --- | --- |
 | `<output_prefix>.tree` | 最终缩并顺序及被 slice 的 bond |
 | `<output_prefix>.snapshot` | 完整树和网络状态，包括预处理分组和 slicing 记录 |
-| `<output_prefix>.csv` | 优化曲线和用时；cost 和张量大小均以 log10 输出 |
+| `<output_prefix>.bin` | LO/NLO 二进制轨迹：显式尝试数，float32 的 log10 cost、weight 和时间 |
+| `<output_prefix>.best.tsv` | LO/NLO 最新 best 数值及遇到它的尝试数、时间 |
+| `<output_prefix>.csv` | 其余程序的优化曲线和用时；cost 和张量大小均以 log10 输出 |
 | `<output_prefix>.option` | 实际使用的参数，包括补上的默认值 |
 | `<output_prefix>.preprocess.tsv` | 预处理 contraction 数、预处理总 cost、最终 cost 及二者比值的 log10 |
 | `<output_prefix>.restarts.tsv` | 每次完整搜索的 cost、用时及选中的最好结果编号 |

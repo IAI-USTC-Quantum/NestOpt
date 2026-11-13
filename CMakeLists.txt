@@ -99,6 +99,13 @@ if(NESTOPT_BUILD_TESTS)
 	target_link_libraries(test_tensor_network PRIVATE nestopt::core)
 	add_test(NAME tensor_network COMMAND test_tensor_network "${CMAKE_CURRENT_SOURCE_DIR}/tn")
 	if(NESTOPT_BUILD_EXAMPLES)
+		find_package(Python3 COMPONENTS Interpreter QUIET)
+		if(Python3_Interpreter_FOUND)
+			add_test(NAME search_history COMMAND "${Python3_EXECUTABLE}"
+				"${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search_history.py"
+				--build "$<TARGET_FILE_DIR:nestopt_search_history>")
+			set_tests_properties(search_history PROPERTIES TIMEOUT 120)
+		endif()
 		add_test(NAME cotengra_program COMMAND ${CMAKE_COMMAND}
 			-DPROGRAM=$<TARGET_FILE:nestopt_cotengra>
 			-DCHECKER=$<TARGET_FILE:test_cotengra_optimizers>

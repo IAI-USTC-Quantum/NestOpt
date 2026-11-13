@@ -233,13 +233,14 @@ Additional options:
 
 | Option | Applies to | Meaning | Default |
 | --- | --- | --- | --- |
-| `log_interval_s` | One-level, SA and Forest | Seconds between periodic curve records | 0.1 |
+| `log_interval_s` | LO, NLO, SA and Forest | Minimum seconds between curve records | 0 for LO/NLO; 0.1 otherwise |
+| `log_interval_steps` | LO and NLO | Sample every N candidate attempts; best tracking still runs on every update | 1 |
 | `size_1` | Two-level | Outer window size, at least `size_0` | 100 |
 | `step_1` | Two-level | Total candidate attempts, including rejected candidates | 1000 |
 | `optimizer_trial` | Two-level | Maximum trials per outer window | 5 |
 | `accept_randomness` | Two-level | Randomness used by outer linear acceptance | 0.01 |
 
-The one-level example records the initial state, then the first completed step in each `log_interval_s` period, and always the final step. Missed periods are not replayed. Two-level CSV columns `step`, `window`, and `trial` record cumulative candidate attempts, the current outer-window number, and the attempt within that window. NLO checks its step and time limits before each candidate, without interrupting the inner optimizer. A time limit can therefore be exceeded by one in-flight candidate. Exact-solver cost grows rapidly with window size; increasing `size_0` can substantially increase runtime.
+LO and NLO record every candidate attempt by default, including rejections. Initial and final states are always recorded, even with sampling enabled. Binary records contain the explicit attempt number, current cost, weight, elapsed time and acceptance; NLO also records the window number and the previous cost if accepted or proposed cost if rejected. Best values are not repeated in the trajectory: a separate `.best.tsv` stores the latest full-precision best, its `best_attempt` and encounter time, without additional tree saves. See [the binary format](docs/output_format.md) for readers and sampling options. NLO checks its step and time limits before each candidate, without interrupting the inner optimizer. A time limit can therefore be exceeded by one in-flight candidate. Exact-solver cost grows rapidly with window size; increasing `size_0` can substantially increase runtime.
 
 ### Results and Continued Runs
 
@@ -249,7 +250,9 @@ Each run writes the following files; SA also writes `.annealing.tsv`, and Forest
 | --- | --- |
 | `<output_prefix>.tree` | Final contraction order and any sliced bonds |
 | `<output_prefix>.snapshot` | Full tree and network state, including preprocessing groups and slicing records |
-| `<output_prefix>.csv` | Optimization curve and elapsed time; costs and tensor sizes are in log10 units |
+| `<output_prefix>.bin` | LO/NLO binary trajectory; explicit attempts, float32 log10 costs/weights and time |
+| `<output_prefix>.best.tsv` | LO/NLO latest best numbers and the attempt/time where that best was encountered |
+| `<output_prefix>.csv` | Other drivers' optimization curves and elapsed time; costs and tensor sizes are in log10 units |
 | `<output_prefix>.option` | Effective configuration, including defaults |
 | `<output_prefix>.preprocess.tsv` | Preprocessing contraction count, total preprocessing cost, final cost, and their log10 ratio |
 | `<output_prefix>.restarts.tsv` | Costs and elapsed times for every complete search, with the selected best run |

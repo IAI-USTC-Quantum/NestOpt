@@ -1,4 +1,5 @@
 #include "tree_test_support.hpp"
+#include "../source/search_history.hpp"
 #include "nestopt/builders/common.hpp"
 #include "nestopt/builders/random.hpp"
 #include "nestopt/optimizers/exact.hpp"
@@ -761,6 +762,15 @@ void test_datasets(const std::filesystem::path& directory) {
 }
 
 std::pair<double, double> read_curve_cost_memory(const char* path, bool last) {
+	if (last) {
+		auto best_path = std::filesystem::path(path);
+		best_path.replace_extension(".best.tsv");
+		std::ifstream best_input(best_path);
+		if (best_input) {
+			const auto best = example::history::read_best(best_input);
+			return {example::history::single(best.cost), example::history::single(best.weight)};
+		}
+	}
 	std::ifstream input(path);
 	std::string header;
 	std::string row;
@@ -815,6 +825,11 @@ void check_resumed_curve(const char* before, const char* after) {
 
 int main(int argc, char** argv) {
 	try {
+		if (argc == 4 && std::string(argv[1]) == "--check-float32") {
+			require(example::history::single(std::stod(argv[2])) == example::history::single(std::stod(argv[3])),
+			        "values differ at float32 precision");
+			return 0;
+		}
 		if (argc == 4 && std::string(argv[1]) == "--check-resume") {
 			check_resumed_curve(argv[2], argv[3]);
 			return 0;

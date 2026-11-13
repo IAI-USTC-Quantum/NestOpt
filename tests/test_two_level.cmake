@@ -28,7 +28,7 @@ file(STRINGS "${WORK}/fresh.csv" rows)
 list(LENGTH rows row_count)
 list(GET rows 0 header)
 list(GET rows 2 first_update)
-if(NOT row_count EQUAL 4 OR NOT header MATCHES ",window,trial," OR NOT first_update MATCHES "^1,")
+if(NOT row_count EQUAL 4 OR NOT header MATCHES ",window," OR NOT first_update MATCHES "^1,")
 	message(FATAL_ERROR "step_1=2 must emit exactly two candidate attempts, not two windows")
 endif()
 list(GET rows -1 last)
@@ -113,7 +113,8 @@ if(NOT result EQUAL 1 OR NOT error MATCHES "mode must be new, load or resume")
 endif()
 
 foreach(bad IN ITEMS "step_0 i nope" "step_0 d 5" "size_0 i -1" "size_0 i 31" "size_1 i 2" "step_1 i -1"
-	"optimizer_trial i 0" "accept_randomness d -0.1" "log_interval_s d 0.1"
+	"optimizer_trial i 0" "accept_randomness d -0.1" "log_interval_s d -0.1"
+	"log_interval_steps i 0" "log_interval_steps i -1" "log_interval_steps d 2"
 	"save_interval_steps i 0" "save_interval_steps i -1" "save_interval_steps d 2"
 	"randomness d -0.1" "time_limit_s d -1" "seed i -1" "unknown i 1" "seed i 4oops" "seed q 4" "seed i" "seed i 4 5"
 	"builder a invalid" "build_trials i 0" "build_trials d 2" "max_cluster_size i 0"

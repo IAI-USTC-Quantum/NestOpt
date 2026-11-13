@@ -44,6 +44,8 @@
 !/tests/test_greedy_builder.cmake
 !/tests/test_components.cmake
 !/tests/test_cotengra.cmake
+!/tests/decode_history.cmake
+!/tests/test_search_history.py
 !/examples/
 !/examples/*.option
 !/tn/
@@ -56,6 +58,12 @@
 !/docs/reference.zh-CN.md
 !/docs/algorithms.zh-CN.md
 !/docs/algorithms.zh-CN.outline.md
+!/docs/output_format.md
+
+# Binary search-history readers and migration utility.
+!/tools/
+!/tools/search_history.cpp
+!/tools/search_history.py
 
 # macOS resource forks can have the same extension as an allowed file.
 ._*
