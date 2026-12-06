@@ -8,6 +8,8 @@ NestOpt is a C++23 library for finding and optimizing tensor-network contraction
 
 The library plans contractions; it does not store tensor entries or perform the numerical tensor contractions.
 
+The [algorithm guide](docs/algorithms.md) explains how NestOpt builds and improves contraction trees, proves the cost bound for preprocessing, and derives the slicing score. See the [API reference](docs/reference.md) for classes and operations.
+
 ## Features
 
 - Initial-tree builders, including random, greedy/random-greedy, path, exact, random cluster coarsening, and recursive partitioning.

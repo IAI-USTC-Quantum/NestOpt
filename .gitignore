@@ -56,8 +56,8 @@
 !/docs/
 !/docs/reference.md
 !/docs/reference.zh-CN.md
+!/docs/algorithms.md
 !/docs/algorithms.zh-CN.md
-!/docs/algorithms.zh-CN.outline.md
 !/docs/output_format.md
 
 # Binary search-history readers and migration utility.

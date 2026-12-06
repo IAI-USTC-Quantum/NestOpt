@@ -2,6 +2,8 @@
 
 [English](reference.md) | [简体中文](reference.zh-CN.md)
 
+See the [algorithm guide](algorithms.md) for the update rules, cost model, and proofs.
+
 ## Objects and Their Data
 
 - **TensorNetwork (the input TN)**:
