@@ -2,6 +2,7 @@
 #define NESTOPT_KERNELS_ROTATION3_HPP
 
 #include "nestopt/tree/contract.hpp"
+#include "nestopt/numeric/squeeze.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -143,6 +144,27 @@ inline double metropolis_probability(double current_cost, double proposed_cost, 
 }
 
 enum class RotationCostUpdate { eager, deferred };
+
+inline Rotation3Result attempt_squeeze_rotation(TreeNode* lower, bool exchange_left,
+        const FlatEdges& edges, bool connected, double allowance, RotationCostUpdate costs,
+        TreeNode* root, const Squeeze& objective, int internal_count,
+        std::int64_t& score, ThreeSubtreeRotation& scratch) {
+	if (!propose_three_subtree_rotation(lower, exchange_left, edges, connected, scratch))
+		return {};
+	// The upper output and all ancestors keep their boundaries; only the lower rank changes.
+	const auto old_weight = lower->val.this_weight, new_weight = scratch.lower_value.this_weight;
+	const int delta = objective.node_score(new_weight, internal_count) -
+	                  objective.node_score(old_weight, internal_count);
+	if ((objective.over_ceiling(new_weight) && !objective.over_ceiling(old_weight)) ||
+	    (delta > 0 && delta >= allowance))
+		return {true, false, delta > 0};
+	if (costs == RotationCostUpdate::eager)
+		apply_three_subtree_rotation(scratch, root);
+	else
+		apply_three_subtree_rotation(scratch);
+	score += delta;
+	return {true, true, delta > 0};
+}
 
 // Selection and threshold sampling belong to the optimizer. Specialization
 // shares the rotation mechanics without a runtime energy branch in the kernel.

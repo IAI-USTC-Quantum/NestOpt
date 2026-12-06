@@ -40,18 +40,21 @@ struct AnnealingResult {
 	double best_cost = std::numeric_limits<double>::quiet_NaN();
 	std::size_t best_step = 0;
 	double time_to_best_s = 0.;
+	double rotation_loop_s = 0.;
 };
 
 template <typename LatType = TensorNetwork>
 struct AnnealingOptimizer : CountedOptimizer {
 	static constexpr int default_steps = 100000;
 	AnnealingSchedule schedule;
+	std::optional<Squeeze> squeeze;
 	StopCondition stop{default_steps, {}};
 	AnnealingBestPolicy best_policy = AnnealingBestPolicy::none;
 	OptimizerIdentifier identifier;
 	OptimizerCallbacks<AnnealingProgress, LatType> callbacks;
 	std::size_t output_interval_steps = 0;
 	std::size_t save_interval_steps = 0;
+	bool time_rotation_loop = false;
 	AnnealingResult result;
 
 	const typename Agent<LatType>::Backup& best_tree() const {
@@ -63,7 +66,7 @@ struct AnnealingOptimizer : CountedOptimizer {
 	template <typename RandomEngine>
 	bool run(Agent<LatType>& agent, double, RandomEngine& rand) {
 		schedule.validate();
-		if ((!stop.max_steps && !stop.time_limit_s) || (stop.max_steps && *stop.max_steps == 0))
+		if ((!stop.max_steps && !stop.time_limit_s && !stop.deadline) || (stop.max_steps && *stop.max_steps == 0))
 			throw std::invalid_argument("SA requires a positive step limit or a time limit");
 		agent.validate_connected(schedule.connected);
 		auto timer = stop.start();
@@ -75,22 +78,27 @@ struct AnnealingOptimizer : CountedOptimizer {
 		result.initial_cost = result.final_cost = window.root->val.contraction_cost;
 		best_.reset();
 		const bool track_best = best_policy != AnnealingBestPolicy::none;
+		const int internal_count = static_cast<int>(window.internal_nodes->size());
+		auto width_score = squeeze ? squeeze->score(*window.internal_nodes) : 0;
+		auto best_width_score = width_score;
+		ThreeSubtreeRotation width_scratch;
 		if (track_best) {
 			result.best_cost = result.initial_cost;
 			best_ = agent.back_up();
 		}
-		const auto costs = schedule.energy == RotationEnergy::local && !track_best ?
+		const auto costs = (squeeze || schedule.energy == RotationEnergy::local) && !track_best ?
 		    RotationCostUpdate::deferred : RotationCostUpdate::eager;
 		const auto repair = costs == RotationCostUpdate::deferred ?
 		    detail::CallbackCostRepair::window : detail::CallbackCostRepair::ancestors;
 		double temperature = schedule.initial_temperature;
+		double last_temperature = temperature;
 		AnnealingProgress progress{{0, temperature, false, false, result.initial_cost},
 		                           result.best_cost, OptimizerEvent::start};
 		clock.report(callbacks, progress, agent, identifier, true, true, detail::CallbackCostRepair::ancestors);
 		constexpr std::size_t clock_interval = 1000;
 		const auto stopped = [&] {
 			return (stop.max_steps && result.stats.attempted >= *stop.max_steps) ||
-			    (stop.time_limit_s && result.stats.attempted % clock_interval == 0 && timer.expired());
+			    (timer.budget() && result.stats.attempted % clock_interval == 0 && timer.expired());
 		};
 		std::vector<TreeNode*> candidates;
 		candidates.reserve(window.internal_nodes->size());
@@ -102,7 +110,9 @@ struct AnnealingOptimizer : CountedOptimizer {
 		const bool has_callbacks = callbacks.output || callbacks.save;
 		const bool timed_callbacks = (callbacks.output && callbacks.output_interval_s > 0.) ||
 		    (callbacks.save && callbacks.save_interval_s > 0.);
+		const auto loop_start = time_rotation_loop ? TIMER::BudgetTimer::Clock::now() : TIMER::BudgetTimer::TimePoint{};
 		while (!stopped()) {
+			last_temperature = temperature;
 			++result.stats.attempted;
 			Rotation3Result update;
 			if (!candidates.empty()) {
@@ -111,15 +121,21 @@ struct AnnealingOptimizer : CountedOptimizer {
 				    u == 0. ? std::numeric_limits<double>::max() : -temperature * std::log(u);
 				auto* lower = candidates[choose(rand)];
 				const bool exchange_left = side(rand);
-				update = schedule.energy == RotationEnergy::local
+				if (squeeze)
+					update = attempt_squeeze_rotation(lower, exchange_left, window.flat_edges,
+					    schedule.connected, allowance, costs, window.root, *squeeze,
+					    internal_count, width_score, width_scratch);
+				else update = schedule.energy == RotationEnergy::local
 				    ? attempt_rotation3_local(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root)
 				    : attempt_rotation3(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root);
 			}
 			result.stats.proposed += update.proposed;
 			result.stats.accepted += update.accepted;
 			result.stats.uphill_accepted += update.accepted && update.uphill;
-			if (track_best && update.accepted && window.root->val.contraction_cost < result.best_cost) {
+			if (track_best && update.accepted && (squeeze ? width_score < best_width_score :
+			        window.root->val.contraction_cost < result.best_cost)) {
 				best_ = agent.back_up();
+				best_width_score = width_score;
 				result.best_cost = window.root->val.contraction_cost;
 				result.best_step = result.stats.attempted;
 				result.time_to_best_s = timer.elapsed();
@@ -144,6 +160,8 @@ struct AnnealingOptimizer : CountedOptimizer {
 			if (temperature <= schedule.final_temperature * (1. + 1e-12))
 				temperature = schedule.final_temperature;
 		}
+		if (time_rotation_loop)
+			result.rotation_loop_s = std::chrono::duration<double>(TIMER::BudgetTimer::Clock::now() - loop_start).count();
 		if (best_policy == AnnealingBestPolicy::restore)
 			agent.restore(window, *best_);
 		const bool reorder = agent.connected_output_pending();
@@ -156,6 +174,7 @@ struct AnnealingOptimizer : CountedOptimizer {
 				agent.reorder_connected();
 				agent.fix_cost(true);
 				result.best_cost = window.root->val.contraction_cost;
+				if (squeeze) best_width_score = squeeze->score(*window.internal_nodes);
 				best_ = agent.back_up();
 				agent.restore(window, terminal);
 			}
@@ -164,7 +183,8 @@ struct AnnealingOptimizer : CountedOptimizer {
 		agent.fix_cost(true);
 		result.final_cost = window.root->val.contraction_cost;
 		if (reorder && track_best &&
-		    (best_policy == AnnealingBestPolicy::restore || result.final_cost < result.best_cost)) {
+		    (best_policy == AnnealingBestPolicy::restore || (squeeze ?
+		        squeeze->score(*window.internal_nodes) < best_width_score : result.final_cost < result.best_cost))) {
 			best_ = agent.back_up();
 			result.best_cost = result.final_cost;
 		}
@@ -177,6 +197,7 @@ struct AnnealingOptimizer : CountedOptimizer {
 		}
 		progress.event = OptimizerEvent::finish;
 		progress.step = result.stats.attempted;
+		progress.temperature = last_temperature;
 		progress.best_cost = result.best_cost;
 		progress.current_cost = result.final_cost;
 		progress.proposed = progress.accepted = false;

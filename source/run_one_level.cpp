@@ -20,7 +20,7 @@ OPTION::Option read_options(const char* path) {
 	auto option = example::read_options(path, {
 	    {"size_0", 16}, {"step_0", 10000}, {"log_interval_s", 0.}, {"log_interval_steps", 1},
 	    {"save_interval_steps", 10000},
-	    {"preprocess", std::string("aggressive")}});
+	    {"preprocess", std::string("unbounded")}});
 	example::validate_nonnegative(option, {"log_interval_s"});
 	if (option.get<int>("log_interval_steps") <= 0)
 		throw std::invalid_argument("log_interval_steps must be positive");

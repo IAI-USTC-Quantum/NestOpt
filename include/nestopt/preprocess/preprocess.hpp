@@ -11,7 +11,7 @@
 
 namespace nestopt {
 
-enum class PreprocessMode { none, bounded, aggressive };
+enum class PreprocessMode { none, bounded, unbounded };
 
 inline constexpr std::string_view preprocess_mode_name(PreprocessMode mode) {
 	switch (mode) {
@@ -19,8 +19,8 @@ inline constexpr std::string_view preprocess_mode_name(PreprocessMode mode) {
 		return "none";
 	case PreprocessMode::bounded:
 		return "bounded";
-	case PreprocessMode::aggressive:
-		return "aggressive";
+	case PreprocessMode::unbounded:
+		return "unbounded";
 	}
 	throw std::invalid_argument("invalid preprocessing mode");
 }
@@ -30,9 +30,9 @@ inline PreprocessMode parse_preprocess_mode(std::string_view value) {
 		return PreprocessMode::none;
 	if (value == "bounded")
 		return PreprocessMode::bounded;
-	if (value == "aggressive")
-		return PreprocessMode::aggressive;
-	throw std::invalid_argument("preprocess must be none, bounded or aggressive");
+	if (value == "unbounded" || value == "aggressive")
+		return PreprocessMode::unbounded;
+	throw std::invalid_argument("preprocess must be none, bounded or unbounded");
 }
 
 // No-op preprocessor.
@@ -47,14 +47,13 @@ class NonPreprocess {
 template <typename NodeKey> class Preprocess {
   public:
 	std::set<NodeKey> avoids;
-	PreprocessMode mode = PreprocessMode::aggressive;
+	PreprocessMode mode = PreprocessMode::unbounded;
 
-	// Preserve the original aggressive preprocessing as the API default.
 	Preprocess() = default;
 	explicit Preprocess(PreprocessMode selected_mode) : mode(selected_mode) {}
 	// Keep avoid nodes out of the reducible set.
 	explicit Preprocess(const std::set<NodeKey>& p,
-	                    PreprocessMode selected_mode = PreprocessMode::aggressive)
+	                    PreprocessMode selected_mode = PreprocessMode::unbounded)
 	    : avoids(p), mode(selected_mode) {}
 
 	// Run preprocessing on the allowed subnetwork.
@@ -78,7 +77,7 @@ template <typename NodeKey> class Preprocess {
 			return value <= bound + relative_tolerance;
 	}
 
-	static bool aggressive_absorb_allowed(double shared_weight, double this_weight) {
+	static bool unbounded_absorb_allowed(double shared_weight, double this_weight) {
 		const double removed_weight = cost_domain::is_linear ? shared_weight * shared_weight : 2. * shared_weight;
 		// Equal-size contractions can differ by a few ulps after weight accumulation.
 		return weight_no_greater(this_weight, removed_weight);
@@ -91,9 +90,9 @@ template <typename NodeKey> class Preprocess {
 			return first + second;
 	}
 
-	// The aggressive rule preserves the historical boundary-weight criterion.
+	// With shared bond product p, |AB| <= |B| exactly when |A| <= p^2.
 	template <typename NetType>
-	static std::pair<bool, typename NetType::IterNode> search_aggressive(
+	static std::pair<bool, typename NetType::IterNode> search_unbounded(
 	    typename NetType::IterNode& it, const typename NetType::NodeKeySetType& part) {
 		std::map<typename NetType::NodeKeyType, double, typename NetType::TraitType::nodekey_less> legs;
 		auto this_weight = it->second.val->val.this_weight;
@@ -102,7 +101,7 @@ template <typename NodeKey> class Preprocess {
 				auto [leg_it, inserted] =
 				    legs.emplace(e.nb_key(), cost_domain::weight_identity());
 				cost_domain::accumulate_weight(leg_it->second, e.val);
-				if (aggressive_absorb_allowed(leg_it->second, this_weight))
+				if (unbounded_absorb_allowed(leg_it->second, this_weight))
 					return {true, e.nb_node()};
 			}
 		}
@@ -184,7 +183,7 @@ template <typename NodeKey> class Preprocess {
 				if (site_it != lat.end()) {
 					auto [succ, nb_it] = mode == PreprocessMode::bounded ?
 					                             search_bounded<NetType>(lat, site_it, part) :
-					                             search_aggressive<NetType>(site_it, part);
+					                             search_unbounded<NetType>(site_it, part);
 					if (succ) {
 						perform = true;
 						if (mode == PreprocessMode::bounded)

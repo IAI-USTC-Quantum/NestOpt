@@ -696,8 +696,10 @@ void test_bounded_preprocess() {
 	ct::Preprocess<std::string> bounded({"a1", "a2", "b1", "b2", "c"}, ct::PreprocessMode::bounded);
 	require(ct::preprocess_mode_name(ct::parse_preprocess_mode("none")) == "none" &&
 	            ct::preprocess_mode_name(ct::parse_preprocess_mode("bounded")) == "bounded" &&
-	            ct::preprocess_mode_name(ct::parse_preprocess_mode("aggressive")) == "aggressive",
+	            ct::preprocess_mode_name(ct::parse_preprocess_mode("unbounded")) == "unbounded",
 	        "preprocessing mode names round trip");
+	require(ct::parse_preprocess_mode("aggressive") == ct::PreprocessMode::unbounded,
+	        "old option files select unbounded preprocessing");
 	expect_invalid([] { (void)ct::parse_preprocess_mode("safe"); });
 
 	std::default_random_engine rand(17);

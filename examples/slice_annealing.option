@@ -1,0 +1,17 @@
+# The compact input supplies only the topology. Run examples/one_level.option
+# first for this example tree, or point tree_input to any matching tree.
+# Each round proposes one uniformly random cut/uncut exchange after the rotations.
+# A rejected exchange keeps the previous cut set. The .tree and .best.tree
+# files store the terminal and historical-best topology with their own cuts.
+tensor_file          a tn/peps12_12.txt
+tree_input           a output/one_level.tree
+output_prefix        a output/slice_annealing
+seed                 i 1
+num_slices           i 6
+rounds               i 100
+rotations_per_round  i 1000
+# Both moves use log10(total FLOPs) and the same temperature in a round.
+# Total FLOPs include all slices, even when the exchanged dimensions differ.
+# Temperatures decrease geometrically across rounds; equal values hold T fixed.
+sa_tstart            d 1
+sa_tfinal            d 0.05

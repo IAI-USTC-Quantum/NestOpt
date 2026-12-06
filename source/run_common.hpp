@@ -67,9 +67,11 @@ inline OPTION::Option read_options(const char* path, const OPTION::Option& progr
 		defaults.set(key, value);
 	OPTION::Option option;
 	input >> option;
-	for (const auto& [key, value] : option) {
+	for (auto& [key, value] : option) {
 		if (!defaults.contains(key))
 			throw std::invalid_argument("unknown option: " + key);
+		if (std::holds_alternative<long long>(defaults.at(key)) && std::holds_alternative<int>(value))
+			value = static_cast<long long>(std::get<int>(value));
 		if (value.index() != defaults.at(key).index())
 			throw std::invalid_argument("invalid option type: " + key);
 	}
@@ -79,7 +81,8 @@ inline OPTION::Option read_options(const char* path, const OPTION::Option& progr
 	const auto& mode = option.get<std::string>("mode");
 	if (mode != "new" && mode != "load" && mode != "resume")
 		throw std::invalid_argument("mode must be new, load or resume");
-	(void)nestopt::parse_preprocess_mode(option.get<std::string>("preprocess"));
+	const auto preprocessing = nestopt::parse_preprocess_mode(option.get<std::string>("preprocess"));
+	option.set("preprocess", std::string(nestopt::preprocess_mode_name(preprocessing)));
 	if (local_options) {
 		const int size = option.get<int>("size_0");
 		if (size < 3)

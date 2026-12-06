@@ -505,6 +505,20 @@ void test_schedule() {
 	const auto unchanged = run_schedule(tree.agent, window, schedule, rand, steps, {}, 0.);
 	require(unchanged.stats.attempted == 0 && rand == saved_rand &&
 	        tree.agent.compact_tree().contractions == saved_path, "expired time guard changed the tree or RNG");
+
+	ct::AnnealingOptimizer sparse;
+	sparse.schedule = {1., 0.001, true, ct::RotationEnergy::local, std::pow(0.001, 1. / (steps - 1))};
+	sparse.stop.max_steps = steps;
+	sparse.output_interval_steps = 100000;
+	std::size_t endpoints = 0;
+	sparse.callbacks.output = [&](const auto& p, const auto&, const auto&) {
+		++endpoints;
+		require((p.event == ct::OptimizerEvent::start && p.temperature == 1.) ||
+		        (p.event == ct::OptimizerEvent::finish && p.step == steps && p.temperature == 0.001),
+		        "sparse output must report the actual final-attempt temperature");
+	};
+	tree.agent.optimize(window, sparse, window.window_cost(), rand);
+	require(endpoints == 2, "sparse output should only report the endpoints of a short run");
 }
 
 void test_local_time_budget() {
@@ -690,14 +704,20 @@ void test_best_policies_and_callbacks() {
 	}
 }
 
-void test_annealing_local() {
+void test_annealing_local(bool with_cooling = false) {
 	ct::AnnealingLocalOptimizer optimizer;
 	require(optimizer.sa.schedule.initial_temperature == 1. && optimizer.sa.schedule.final_temperature == 1. &&
 	            optimizer.sa.schedule.energy == ct::RotationEnergy::local && optimizer.sa.stop.max_steps == 1000000 &&
 	            !optimizer.sa.stop.time_limit_s && optimizer.sa.best_policy == ct::AnnealingBestPolicy::none &&
-	            !optimizer.sa.callbacks.output && !optimizer.sa.callbacks.save && optimizer.lo.size == 12 &&
+	            !optimizer.sa.callbacks.output && !optimizer.sa.callbacks.save && !optimizer.cooling && optimizer.lo.size == 12 &&
 	            optimizer.lo.stop.max_steps == 1000 && !optimizer.lo.stop.time_limit_s &&
 	            optimizer.lo.exact.randomness == 0.01, "SA + LO defaults changed");
+	if (with_cooling) {
+		optimizer.sa.stop.max_steps = 100;
+		auto& cooling = optimizer.cooling.emplace();
+		cooling.stop = optimizer.sa.stop;
+		cooling.schedule = {1., 0.05, true, ct::RotationEnergy::local, std::exp(std::log(0.05) / 99.)};
+	}
 	TestTree<ct::TensorNetwork> manual(make_network(9)), combined(make_network(9));
 	build_path(manual, 9);
 	build_path(combined, 9);
@@ -706,6 +726,9 @@ void test_annealing_local() {
 	auto sa = optimizer.sa;
 	auto lo = optimizer.lo;
 	const bool sa_changed = manual.agent.optimize(mw, sa, mw.window_cost(), manual_rng);
+	bool cooled = false;
+	if (auto cooling = optimizer.cooling)
+		cooled = manual.agent.optimize(mw, *cooling, mw.window_cost(), manual_rng);
 	const auto terminal = manual.agent.compact_tree().contractions;
 	const bool lo_changed = manual.agent.optimize(mw, lo, mw.window_cost(), manual_rng);
 	optimizer.identifier = {{2, 3}};
@@ -720,10 +743,13 @@ void test_annealing_local() {
 		check_tree(cw.root, cw.flat_edges);
 	};
 	const bool changed = combined.agent.optimize(cw, optimizer, cw.window_cost(), combined_rng);
-	require(starts == 1 && optimizer.sa.result.stats.attempted == 1000000 && optimizer.lo.steps_run == 1000 &&
-	            changed == (sa_changed || lo_changed) && combined_rng == manual_rng &&
+	if (with_cooling)
+		require(optimizer.cooling->result.stats.attempted == 100 && optimizer.cooling->identifier == optimizer.identifier &&
+		            optimizer.cooling->result.initial_cost == optimizer.sa.result.final_cost, "cooling did not continue warmup");
+	require(starts == 1 && optimizer.sa.result.stats.attempted == *optimizer.sa.stop.max_steps && optimizer.lo.steps_run == 1000 &&
+	            changed == (sa_changed || cooled || lo_changed) && combined_rng == manual_rng &&
 	            combined.agent.compact_tree().contractions == manual.agent.compact_tree().contractions,
-	        "SA + LO differs from the two explicit calls");
+	        "SA + LO differs from running its stages explicitly");
 	bool threw = false;
 	try { (void)optimizer.sa.best_tree(); } catch (const std::logic_error&) { threw = true; }
 	require(threw, "SA + LO retained an SA best backup");
@@ -990,6 +1016,7 @@ int main() {
 		test_warmup_and_energy();
 		test_best_policies_and_callbacks();
 		test_annealing_local();
+		test_annealing_local(true);
 		test_mixed_connected_sa();
 		test_mixed_local_optimizers();
 		test_small_exact_result();

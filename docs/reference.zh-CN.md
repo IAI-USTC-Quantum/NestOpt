@@ -60,7 +60,7 @@
 
 - **WindowExpansion（展开结果）**：窗口 leaves、internal nodes 和展开时累加的 cost。cost 随选择结果单独返回，不存入 TreeWindow。
 
-- **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `aggressive`，并可用 `avoids` 排除节点。`bounded` 对单邻居和双邻居使用 $q o \le p$ 判据，没有第二个邻居时取 $q=1$，因此可以吸收初态张量。在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
+- **Preprocessor（预处理策略）**：决定哪些 tensors 可以提前吸收。`nestopt::Preprocess<NodeKey>` 接受 `PreprocessMode::none`、`bounded` 或 `unbounded`，并可用 `avoids` 排除节点。`bounded` 对单邻居和双邻居使用 $q o \le p$ 判据，没有第二个邻居时取 $q=1$，因此可以吸收初态张量。在 dense-FLOP 模型下把最优 cost 的可能劣化限制在固定 contraction cost 内，但不保持无约束全局最优。`NonPreprocess` 是保留的 no-op 兼容策略。
 
 - **GreedyBuilder（初始建树或窗口重建）**：位于 `nestopt/builders/greedy.hpp`。公开参数 `costmod=1`、`temperature=0` 必须有限，且 `costmod>0`、`temperature>=0`。`run(lat, absorb, contract, rand)` 连接全部输入节点并返回最终节点值。使用 [Cotengra 的 size-score 约定](https://cotengra.readthedocs.io/en/latest/autoapi/cotengra/pathfinders/path_basic/index.html)：`s = S_AB/costmod - costmod*(S_A+S_B)`。`S` 是实际元素数，不是 LINEAR 域内部的平方根 weight；用符号和 log magnitude 比较分数，避免把很大的 LOG 域 size 取指数。零温度直接最小化 `s`，不消耗随机数；正温度最小化 `sign(s)*ln(abs(s)) - temperature*Gumbel`，`s=0` 的 signed-log 项取 0。候选优先级缓存到任一端点改变，严格同分时按插入顺序选择。按 cotengrust 0.2.1 的规则，每条非单位维度的平行 bond 分别加入带独立扰动的初始候选；合并后，每个不同邻居只加入一个候选。选中一对张量后缩并它们之间的全部平行 bond，自由脚计入大小。通过惰性失效的堆，只更新新张量涉及的候选。完成各有效连通分量后，按输出大小从小到大合并，不再消耗随机数。维度为 1 的 bond 不连接搜索分量，但保留在源网络和 cost 计算中。参数在单次调用中固定，不保存树、种群、预处理策略或跨调用的 RNG/cache；重复构建并按 FLOP cost 取最好使用 `Agent::build_tree(..., build_trials)`，窗口重建使用 `Agent::rebuild_window`。与 `TensorNetwork` 一样不支持自环和超边。这是规则层面的本地实现，不复刻 Rust 的哈希遍历次序、float32 精度或随机数流。
 
@@ -332,13 +332,17 @@ const auto& result = annealing.result;
 
 `AnnealingBestPolicy::none`（默认）不跟踪或备份 best，返回末态；`track` 保留最好树的备份，但仍返回当前末态；`restore` 在最终回调之前恢复 best。`best_tree()` 提供已跟踪的备份，关闭跟踪时调用会报错。`result.initial_cost`、`final_cost`、`best_cost`、`best_step` 和 `time_to_best_s` 每次调用重新统计，未跟踪的 `best_cost` 为 NaN。`AnnealingProgress` 包含事件、尝试步号、温度、当前 cost 和最好 cost。`run` 返回是否接受过 proposal。Forest 将整个调用视为原子操作。
 
-程序层用同一种 SA 拼接高温预热、降温和末温保持。各段沿用当前树及随机数流，通过 `track` 保留全过程 best，但不在段间恢复。`sa_total_steps` 包含 `sa_warmup_steps` 和 `sa_hold_steps`，其余步数用于降温，两个保持段默认均为 0。`sa_return_state=best` 只在全部阶段结束后恢复全过程 best，`terminal` 关闭跟踪。进度输出、周期保存及阶段末保存独立配置。通用 SA 内部不再包含专门的预热或末温保持循环。
+程序层用同一种 SA 拼接高温预热、降温和末温保持，各段沿用当前树及随机数流。高温和降温段使用 `none`；选择 `sa_return_state=best` 时，仅末温段使用 `track`，从入口状态开始跟踪，在保存当前末态后恢复该段 best。`terminal` 则全程关闭跟踪。`sa_total_steps` 包含 `sa_warmup_steps` 和 `sa_hold_steps`，其余步数用于降温；两个保持段默认均为 0，没有运行末温段时返回状态标为 `terminal`。默认各阶段每 10 万次尝试输出一次，并记录端点；默认保存降温前后及已完成阶段的树，周期保存仍可单独配置。通用 SA 内部不包含专门的预热或末温保持循环。
+
+`sa_save_times_s dv 1 2 4 ...` 按每次运行的累计秒数分别保存当前树，时间须为递增正数；即使时间上限中断某个阶段，也另存最终树。该功能不依赖进度输出；`.time_checkpoints.tsv` 记录目标和实际时间、尝试数、分量、cost、weight 及文件名。检查间隔不大于 0.1 秒，实际时间还受优化器时钟轮询和 I/O 影响。按时间输出二进制轨迹时，设置 `log_interval_steps=0`、`log_interval_s=0.1`。
 
 完整搜索的 restart 属于应用层策略，由 `source/run_common.hpp` 中共用的普通函数 `example::run_restarts` 实现，不属于 `AnnealingSchedule` 或某个 Optimizer。LO、NLO、SA 和 Forest 都调用这个外层函数。它在每次额外搜索前恢复原始树，最后恢复各次返回结果中 cost 最低的一棵。搜索回调自行管理 optimizer 和随机数流，返回时须保持 cost 缓存正确、窗口 root/node pool/frontier 不变。程序参数 `restarts` 表示额外搜索次数（默认 0），步数和时间上限均按单次搜索配置；`.restarts.tsv` 记录各次 cost、选中的最好结果编号及累计用时。
 
 ### Reference Optimizers
 
-`annealing_local.hpp` 提供 `AnnealingLocalOptimizer<LatType>`：默认先用局域能量在固定温度 1 做 100 万次 SA 尝试，再做 1000 次 LO(12)，LO 沿用 randomness=0.01。公开成员 `sa` 和 `lo` 各自保存参数、统计和停止条件。SA 默认没有输出/保存回调，也不跟踪或备份 best。两段沿用同一窗口的当前树和随机数流，最后返回 LO 末态，不额外挑选 best。组合层将 `identifier` 传给两段，也可作为 `NestedOptimizer<AnnealingLocalOptimizer<>>` 的内层优化器。SA 留下 false 标签而后续 LO 要求连通输入时，组合层先修复；不受限 LO 则直接延续 SA。最外层返回时执行 Agent 的输出要求。Local 同样使用窗口标签协议，不临时切换 Agent 的全局设置。
+程序选项 `sa_warmup_temperatures dv 5 4 3 2 1` 将总预热步数 `sa_warmup_steps` 平均分到这些恒温阶段，余数分给前面的阶段。温度须非递增，最后一档等于 `sa_initial_temperature`；空列表保持原来的单温度预热。中间阶段保存为 `warm1.tree`、`warm2.tree` 等，`warm.tree` 仍表示全部预热结束。所有预热阶段沿用同一棵当前树和随机数流，不跟踪 best。
+
+`annealing_local.hpp` 提供 `AnnealingLocalOptimizer<LatType>`：默认先用局域能量在固定温度 1 做 100 万次 SA 尝试，再做 1000 次 LO(12)，LO 沿用 randomness=0.01。需要在 LO 前加一段降温时，通过 `cooling.emplace()` 配置第二个 `AnnealingOptimizer`。各段分别保存参数、统计和停止条件。SA 默认没有输出/保存回调，也不跟踪或备份 best。各段沿用同一窗口的当前树和随机数流，最后返回 LO 末态，不额外挑选 best。组合层将 `identifier` 传给每一段，也可作为 `NestedOptimizer<AnnealingLocalOptimizer<>>` 的内层优化器。只有下一段要求连通输入时，组合层才会先修复 false 连通标签。最外层返回时执行 Agent 的输出要求。Local 同样使用窗口标签协议，不临时切换 Agent 的全局设置。
 
 `nestopt/reference_optimizer/local.hpp` 中的 `LocalOptimizer<LatType, Chooser, Expander>` 重复选择窗口并调用 ExactOptimizer。Chooser 和 Expander 默认分别为 `RandomRootChooser` 和 `RandomExpander`；可在构造时指定，例如 `LocalOptimizer local(FlopsRootChooser{}, BFSExpander{});`，策略类型自动推导。两者作为 `chooser` 和 `expander` 成员保存，整个调用使用这一组策略。`nested.hpp` 中的 `NestedOptimizer<InnerOptimizer, Builder, LatType>` 选择较大窗口，使用 builder 和 inner optimizer 构造候选，再按原来的随机阈值接受或恢复；窗口选择、trial 和接受逻辑不变。小于等于 16 的连通分量执行一次 exact，仍由程序层决定，不嵌入这些通用 optimizer。
 

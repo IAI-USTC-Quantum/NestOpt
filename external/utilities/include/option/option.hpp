@@ -56,6 +56,12 @@ namespace OPTION{
 	};
 
 	template<>
+	class TypeAbbr<long long>{
+	public:
+		constexpr static const char* abbr = "q";
+	};
+
+	template<>
 	class TypeAbbr<double>{
 	public:
 		constexpr static const char* abbr = "d";
@@ -117,7 +123,7 @@ namespace OPTION{
 
 	using OptionItem = std::variant<bool,int,double,std::complex<double>,std::string,
 		std::vector<bool>,std::vector<int>,std::vector<double>,
-		std::vector<std::complex<double>>,std::vector<std::string>>;
+		std::vector<std::complex<double>>,std::vector<std::string>,long long>;
 	
 	struct Option: public std::map<std::string, OptionItem>{
 	public:
@@ -262,6 +268,8 @@ namespace OPTION{
 			m=OptionItem(option_scalar_read<bool>(is));
 		}else if(type=="i"){
 			m=OptionItem(option_scalar_read<int>(is));
+		}else if(type=="q"){
+			m=OptionItem(option_scalar_read<long long>(is));
 		}else if(type=="a"){
 			m=OptionItem(option_scalar_read<std::string>(is));
 		}else if(type=="d"){

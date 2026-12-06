@@ -10,13 +10,18 @@ builder                    a random
 build_trials               i 1
 
 # global: active region's total FLOPs; local: sum of the two changed merge FLOPs.
-sa_energy                  a global
+sa_energy                  a local
 sa_initial_temperature     d 0.1
 sa_final_temperature       d 0.0001
 # Total includes both holds; all three stages continue the same live chain.
-sa_warmup_steps            i 0
-sa_hold_steps              i 0
-sa_total_steps             i 100000
+# Example stage lengths, not tuned benchmark settings.
+sa_warmup_steps            q 100000
+# Optional nonincreasing temperatures sharing the total warmup steps equally.
+# The last entry must equal sa_initial_temperature; empty means one stage.
+sa_warmup_temperatures     dv
+sa_hold_steps              q 100000
+sa_total_steps             q 1000000
+# Track and restore best only in the final-temperature hold.
 sa_return_state            a best
 # Program-level extra searches from the same input tree (also available to LO/NLO).
 restarts                   i 0
@@ -25,6 +30,8 @@ require_connected_output       l 1
 
 sa_output                  l 1
 log_interval_s             d 0.1
-log_interval_steps         i 0
+log_interval_steps         i 100000
 sa_save_interval_s         d 0
-sa_save_phase_trees        l 0
+# Optional distinct current-tree saves, in elapsed seconds per run:
+# sa_save_times_s           dv 1 2 4 8 16 32 64 128 256 512 1024
+sa_save_phase_trees        l 1

@@ -36,6 +36,22 @@ ctest --preset profile
 
 This example optimizes the supplied 12-by-12 PEPS network and writes results under `output/one_level`.
 
+For a single-core search from a network without choosing an optimizer, run
+`./build-profile/solver.out tn/peps24_24.txt 30 1 result.tree` (seconds, seed, output).
+The minimum budget is **1 second**, including bounded reduction, one randomized Greedy build and search.
+Below 20 remaining tensors the solver uses deterministic exact search; on timeout it returns the incumbent and reports `exact=time_limit`.
+Otherwise it times 1,000 rotations at (T=1) and continues from that tree. SA-fast can spend up to half the remaining
+time cooling to 0.05 and keeping the best of a final 10,000 cold attempts. The full cooling cap is `round(n^3/5)`;
+there is no quarter-length minimum. LO or NLO uses the time left. After full-tree SA, reduced components of
+240–359 tensors go directly to a 200-leaf window. Components of 360–479 or at least 480 tensors first use
+NLO(100,6) for up to 40 or 80 seconds, respectively; if time remains, they continue from the best tree with
+a 300- or 400-leaf window. In each of these large windows of target size `N`, a candidate undergoes
+`5000*N` rotations at `T=1` and another `5000*N` cooling to `T=0.05`. LO starts from the cooling endpoint:
+6,000 LO(8), 4,000 LO(10), or 2,000 LO(12) attempts for `N=200`, `300`, or `400`, respectively.
+Size tiers and the C++ entry point are in
+[solver.hpp](include/nestopt/solver.hpp). The program reports rotation counts, attempts, time and best cost per refinement stage on stderr;
+without an output path the full contraction order is written to stdout. It does not restart.
+
 The default internal cost domain is `LINEAR`. To use logarithmic arithmetic instead, configure, build, and test with the `profile-log` preset; its executables are in `build-profile-log/`. Input files may use either supported scale regardless of the internal cost domain.
 
 By default, GCC and Clang builds use `-Ofast -march=native`. To disable fast-math and host-specific instructions, add `-DNESTOPT_ENABLE_NATIVE_FAST_MATH=OFF` to the configure command. In particular, disable this option when building a binary for a different CPU.
@@ -62,7 +78,25 @@ The supplied configuration uses NLO(100,6): 1,000 candidate attempts with target
 ./build-profile/two_level.out examples/two_level.option
 ```
 
-Both examples use aggressive preprocessing by default for new runs and optimize the preprocessed window, keeping its fixed contractions intact. The load and resume configurations use the same optimization parameters; loading a contraction order does not restore preprocessing groups, whereas resuming a full snapshot preserves them. These are optimization runs rather than short smoke tests. Reduce the step count or set `time_limit_s` for a quick check.
+Both examples use unbounded preprocessing by default for new runs and optimize the preprocessed window, keeping its fixed contractions intact. The load and resume configurations use the same optimization parameters; loading a contraction order does not restore preprocessing groups, whereas resuming a full snapshot preserves them. These are optimization runs rather than short smoke tests. Reduce the step count or set `time_limit_s` for a quick check.
+
+### FLOPs and transfer pilot
+
+`transfer.out` refines a supplied connected tree using LO or NLO. It scores each
+merge `A,B -> C` by its scalar multiplication count plus
+`alpha * (3*size(A) + 3*size(B) + size(C))`, with sizes in elements.
+This assumes both inputs are copied before multiplication; it is not a measured
+GPU traffic count. The output tree is the best by this score, including step
+zero. Set `alpha=0` for the FLOP-only control. The next two arguments are the
+random seed and the time budget in seconds.
+
+```sh
+./build-profile/transfer.out network.txt start.tree lo.tree 152.78 1 100 lo 16
+./build-profile/transfer.out network.txt start.tree nlo.tree 152.78 1 100 nlo 100 6 25000
+./build-profile/transfer.out network.txt nlo.tree continued.tree 152.78 1 100 nlo-sa 200 10 1000000 4000
+```
+
+In the third command, each candidate runs one million constant-temperature (`T=1`) rotations scored by local FLOPs, then 4,000 LO(10) updates from the terminal SA state. LO and the outer NLO search use the joint objective.
 
 ### Simulated Annealing
 
@@ -82,17 +116,17 @@ Individual rotations remain direct kernel calls. `AnnealingOptimizer` in `refere
 | `sa_warmup_steps` | Initial attempts held at the highest temperature, included in the total | 0 |
 | `sa_hold_steps` | Attempts held at the final temperature after cooling, included in the total | 0 |
 | `sa_energy` | Metropolis score: log10 of global (active-region) FLOPs or of the two changed merge FLOPs (`local`) | global |
-| `sa_return_state` | `best`: track all stages and restore the best at the end; `terminal`: no best tracking or backups | best |
+| `sa_return_state` | `best`: track and restore the best only in the final-temperature hold; `terminal`: no best tracking or backups | best |
 | `sa_output` | Enable progress output | 1 |
-| `log_interval_steps` | If positive, sample every N attempts within each stage instead of by elapsed time; endpoints are also recorded | 0 |
+| `log_interval_steps` | If positive, sample every N attempts within each stage instead of by elapsed time; endpoints are also recorded | 100000 |
 | `sa_save_interval_s` | Periodically overwrite the live `.checkpoint.tree`; 0 disables periodic saves | 0 |
-| `sa_save_phase_trees` | Save live `.warm.tree`, `.cool.tree`, `.hold.tree` for completed stages and `.terminal.tree` at the end, before best restoration | 0 |
+| `sa_save_phase_trees` | Save cooling boundaries as `.warm.tree` and `.cool.tree`, plus `.hold.tree` and `.terminal.tree` at completion, before best restoration | 1 |
 | `time_limit_s` | Optional time limit in seconds; zero lets the schedule finish | 0 |
 | `sa_connected` | Require shared indices in both new local contractions | 1 |
 
-Cooling receives `sa_total_steps - sa_warmup_steps - sa_hold_steps` attempts. With no warmup it includes both temperature endpoints; a single cooling attempt uses the initial temperature. With warmup it starts one cooling increment below the initial temperature. The last stage keeps running at the final temperature. Zero-length stages are skipped. A time limit may interrupt any stage without rescaling it. Attempts in each stage are allocated separately among iterative components using the usual size-squared weighting and uniform floor; exact or trivial components need none. The default restores the best full active-window FLOPs only after all stages. `terminal` disables best tracking and, with local energy, defers aggregate-cache repair until output, saving or return.
+Cooling receives `sa_total_steps - sa_warmup_steps - sa_hold_steps` attempts. With no warmup it includes both temperature endpoints; a single cooling attempt uses the initial temperature. With warmup it starts one cooling increment below the initial temperature. The last stage keeps running at the final temperature. Zero-length stages are skipped. A time limit may interrupt any stage without rescaling it. Attempts in each stage are allocated separately among iterative components using the usual size-squared weighting and uniform floor; exact or trivial components need none. Warmup and cooling never track or restore best. With `sa_return_state=best`, the hold tracks best from its entry state onward and restores it at the end; if no hold runs, the current terminal state is returned and reported as `terminal`. With local energy, untracked stages defer aggregate-cache repair until output, saving or return. Phase saves use the live states, including the input as `.warm.tree` when warmup is zero.
 
-Resuming starts a new schedule from the saved tree. The CSV records the start, periodic samples and the selected `best` or `terminal` state. Its `step` is local to the component and `total_steps` counts attempts since the start of the run. The `.annealing.tsv` summary records initial/best/final costs, attempted/proposed/accepted rotations, uphill acceptances, best step, search time, time-to-best and selected-state policy; untracked best costs are `nan`. Output and saving are independent; disabling progress does not disable final result files. The defaults are examples, not tuned benchmark settings.
+Resuming starts a new schedule from the saved tree. The binary `.bin` records the start, periodic samples, phase boundaries and the selected `best` or `terminal` state; each sample is flushed immediately. Attempts use uint32; current log10 cost, weight, elapsed time and temperature use float32. Phase/event and proposal/acceptance flags are also retained, without repeated best values. The reader reconstructs `total_steps` across components; see [the format and readers](docs/output_format.md). The `.annealing.tsv` summary retains full-precision initial/best/final costs, rotation statistics, best step, search time, time-to-best and selected-state policy; untracked best costs are `nan`. Output and saving are independent; disabling progress does not disable final result files. The defaults are examples, not tuned benchmark settings.
 
 ### Disconnected Networks
 
@@ -184,7 +218,7 @@ size_0               i 16
 step_0               i 10000
 randomness           d 0.01
 exact_connected      l 1
-preprocess           a aggressive
+preprocess           a unbounded
 ```
 
 Shared options:
@@ -211,11 +245,11 @@ Shared options:
 | `randomness` | Randomness used by the exact solver | 0.01 |
 | `exact_connected` | Require connected contractions in the exact solver | 1 |
 | `require_connected_output` | Require a component-separated tree, prepare the top, then search components separately; 0 uses unrestricted whole-tree search | 1 |
-| `preprocess` | Preprocessing mode for a new run: `none`, `bounded`, or `aggressive` | `aggressive` for LO/NLO; `none` for SA/Forest |
+| `preprocess` | Preprocessing mode for a new run: `none`, `bounded`, or `unbounded` | `unbounded` for LO/NLO; `none` for SA/Forest |
 | `time_limit_s` | Total optimization time allocation per restart, in seconds; Forest requires a positive value; LO, NLO and SA use 0 for no time limit | 0 |
 | `component_floor_fraction` | Fraction of time shared uniformly among searchable components; the rest is size-squared weighted | 0.1 |
 
-`none` leaves the input network unchanged. `aggressive` is the historical tensor-size reduction heuristic. `bounded` contracts tensors with one or two distinct tensor neighbors. If the bond products to the target and other neighbor are $p$ and $q$, and the tensor's dangling-leg product is $o$, the contraction is allowed when $q o \le p$, up to a small floating-point tolerance. With only one neighbor, $q=1$, so the condition is $o\le p$; this includes initial-state tensors with no dangling legs. A dimension-one bond alone does not qualify as a connected absorption. In the dense-FLOP model, each such fixed contraction bounds the possible increase of the globally optimal total cost by that contraction's own cost; it does not preserve the unconstrained optimum.
+`none` leaves the input network unchanged. `unbounded` is the historical tensor-size reduction heuristic. `bounded` contracts tensors with one or two distinct tensor neighbors. If the bond products to the target and other neighbor are $p$ and $q$, and the tensor's dangling-leg product is $o$, the contraction is allowed when $q o \le p$, up to a small floating-point tolerance. With only one neighbor, $q=1$, so the condition is $o\le p$; this includes initial-state tensors with no dangling legs. A dimension-one bond alone does not qualify as a connected absorption. In the dense-FLOP model, each such fixed contraction bounds the possible increase of the globally optimal total cost by that contraction's own cost; it does not preserve the unconstrained optimum.
 
 For example, `builder a rcc` and `build_trials i 8` build eight RCC candidates after one preprocessing pass. The four RCC parameters are used only with `builder=rcc`. These options affect only initialization in `mode=new`, not `load`, `resume`, inner random rebuilds, or `optimizer_trial`. All five programs share parameter parsing, common validation, tree initialization/loading, the restart policy, and result-file output in [run_common.hpp](source/run_common.hpp). Their optimizer-specific parameters, optimization loops, and curve formats remain in their respective `.cpp` files. `size_0`, `step_0`, `randomness`, and `exact_connected` apply only to LO/NLO; SA uses the per-attempt schedule above, and Forest uses its own local-solve settings.
 
@@ -250,7 +284,7 @@ Each run writes the following files; SA also writes `.annealing.tsv`, and Forest
 | --- | --- |
 | `<output_prefix>.tree` | Final contraction order and any sliced bonds |
 | `<output_prefix>.snapshot` | Full tree and network state, including preprocessing groups and slicing records |
-| `<output_prefix>.bin` | LO/NLO binary trajectory; explicit attempts, float32 log10 costs/weights and time |
+| `<output_prefix>.bin` | LO/NLO/SA binary trajectory; explicit attempts, float32 log10 costs/weights and time; SA also records temperature and phase |
 | `<output_prefix>.best.tsv` | LO/NLO latest best numbers and the attempt/time where that best was encountered |
 | `<output_prefix>.csv` | Other drivers' optimization curves and elapsed time; costs and tensor sizes are in log10 units |
 | `<output_prefix>.option` | Effective configuration, including defaults |

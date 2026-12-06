@@ -3,6 +3,7 @@
 
 #include "nestopt/reference_optimizer/annealing.hpp"
 #include "nestopt/reference_optimizer/local.hpp"
+#include <optional>
 
 namespace nestopt {
 
@@ -11,6 +12,7 @@ namespace nestopt {
 template <typename LatType = TensorNetwork>
 struct AnnealingLocalOptimizer : CountedOptimizer {
 	AnnealingOptimizer<LatType> sa;
+	std::optional<AnnealingOptimizer<LatType>> cooling;
 	LocalOptimizer<LatType> lo;
 	OptimizerIdentifier identifier;
 
@@ -26,11 +28,18 @@ struct AnnealingLocalOptimizer : CountedOptimizer {
 		auto& window = *agent.view();
 		sa.identifier = lo.identifier = identifier;
 		const bool sa_changed = agent.optimize(window, sa, cost, rand);
+		bool cooled = false;
+		if (cooling) {
+			cooling->identifier = identifier;
+			if (cooling->schedule.connected && !window.connected)
+				agent.reorder_connected();
+			cooled = agent.optimize(window, *cooling, agent.window_cost(), rand);
+		}
 		if (lo.exact.connected && !window.connected)
 			agent.reorder_connected();
 		const bool lo_changed = agent.optimize(window, lo, agent.window_cost(), rand);
 		agent.finish_connected_output();
-		return sa_changed || lo_changed;
+		return sa_changed || cooled || lo_changed;
 	}
 };
 

@@ -8,7 +8,7 @@ output_prefix        a output/one_level
 seed                 i 4
 
 # Initial tree.
-preprocess           a aggressive
+preprocess           a unbounded
 builder              a random
 build_trials         i 1
 

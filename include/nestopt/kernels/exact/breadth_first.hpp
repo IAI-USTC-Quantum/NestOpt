@@ -5,7 +5,9 @@
 #include "nestopt/kernels/exact/weight_rec.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <tuple>
 #include <vector>
@@ -70,8 +72,17 @@ struct breadth_first_split_cache {
 	std::vector<std::uint16_t> values;
 };
 
+namespace detail {
+using ExactDeadline = std::optional<std::chrono::steady_clock::time_point>;
+struct ExactTimeLimit {};
+inline void check_exact_deadline(const ExactDeadline& deadline) {
+	if (deadline && std::chrono::steady_clock::now() >= *deadline)
+		throw ExactTimeLimit{};
+}
+} // namespace detail
+
 // Build and reuse all subset/split pairs for small sizes; indexed by size.
-inline const breadth_first_split_cache& get_breadth_first_split_cache(int size) {
+inline const breadth_first_split_cache& get_breadth_first_split_cache(int size, const detail::ExactDeadline& deadline = {}) {
 	static thread_local std::array<bool, 17> cached_size_built = {};
 	static thread_local std::array<breadth_first_split_cache, 17> cached_splits;
 	if (cached_size_built[size])
@@ -79,7 +90,6 @@ inline const breadth_first_split_cache& get_breadth_first_split_cache(int size) 
 
 	int comb_size = 1 << size;
 	auto& cache = cached_splits[size];
-	cached_size_built[size] = true;
 	cache.totals.clear();
 	cache.offsets.assign(comb_size + 1, 0);
 	cache.values.clear();
@@ -91,6 +101,8 @@ inline const breadth_first_split_cache& get_breadth_first_split_cache(int size) 
 	for (int s = 4; s <= size; ++s) {
 		total = (1 << s) - 1;
 		while (total < comb_size) {
+			if (deadline && (cache.totals.size() % 128 == 0 || s + 3 >= size))
+				detail::check_exact_deadline(deadline);
 			cache.totals.push_back(total);
 			for (int digit = 0, eff_digits = 0; total >> digit; ++digit)
 				if (total >> digit & 1)
@@ -121,11 +133,13 @@ inline const breadth_first_split_cache& get_breadth_first_split_cache(int size) 
 	cache.values.reserve(offset);
 	for (auto& group : split_groups)
 		cache.values.insert(cache.values.end(), group.begin(), group.end());
+	cached_size_built[size] = true;
 	return cache;
 }
 
 // Reusable scratch tables for breadth-first exact contraction on one thread.
 struct breadth_first_workspace {
+	detail::ExactDeadline deadline{};
 	int comb_size = 0;
 	int table_size = 0;
 	std::vector<double> cost_total_rec;
@@ -206,10 +220,10 @@ inline double exact_randomized_total(double cost_total, double random_draw) {
 		return cost_total - random_draw;
 }
 
-template <bool HasCostCap, bool Connected>
+template <bool HasCostCap, bool Connected, typename MergeCost>
 void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
                                    std::default_random_engine& R,
-                                   breadth_first_workspace& workspace) {
+                                   breadth_first_workspace& workspace, const MergeCost& merge_cost) {
 	int comb_size = 1 << size;
 	auto* cost_total_data = workspace.cost_total_rec.data();
 	auto* weight_data = workspace.weight_rec.data();
@@ -237,7 +251,7 @@ void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
 					continue;
 			}
 			const double pair_weight = weight_data[pair];
-			const double pair_cost = cost_domain::contraction_cost_from_weights(
+			const double pair_cost = merge_cost(
 			    pair_weight, weight_data[left], weight_data[right]);
 			if constexpr (HasCostCap) {
 				if (pair_cost >= initial_reject_cost)
@@ -260,7 +274,7 @@ void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
 				this_weight = weight_data[total];
 				const double sub_weight = weight_data[sub];
 				const double complement_weight = pair_weight;
-				this_cost = cost_domain::contraction_cost_from_weights(
+				this_cost = merge_cost(
 				    this_weight, sub_weight, complement_weight);
 				const bool total_calculated = calculated_data[total];
 				const double total_best = total_calculated
@@ -309,10 +323,10 @@ void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
 	}
 }
 
-template <bool HasCostCap, bool Connected>
+template <bool HasCostCap, bool Connected, typename MergeCost>
 void run_breadth_first_cached_split_kernel(int size, double cost_cap, double randomness,
                                            std::default_random_engine& R,
-                                           breadth_first_workspace& workspace) {
+                                           breadth_first_workspace& workspace, const MergeCost& merge_cost) {
 	auto* cost_total_data = workspace.cost_total_rec.data();
 	auto* weight_data = workspace.weight_rec.data();
 	auto* calculated_data = workspace.calculated.data();
@@ -320,7 +334,7 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 	auto* right_child_data = workspace.right_child.data();
 	auto* neighbor = workspace.neighbor.data();
 
-	const auto& splits = get_breadth_first_split_cache(size);
+	const auto& splits = get_breadth_first_split_cache(size, workspace.deadline);
 	const auto* const split_offsets = splits.offsets.data();
 	const auto* const split_values = splits.values.data();
 	const double soft_cost_cap =
@@ -329,7 +343,10 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
 	int total, sub, complement;
 	double this_cost, this_weight, cost_total;
+	unsigned polled = 0;
 	for (const int cached_total : splits.totals) {
+		if (workspace.deadline && (++polled % 128 == 0))
+			detail::check_exact_deadline(workspace.deadline);
 		total = cached_total;
 		if constexpr (Connected) {
 			if (!check_connected(total, neighbor)) {
@@ -351,7 +368,7 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 			const double complement_weight = weight_data[complement];
 			const double sub_total_cost = cost_total_data[sub];
 			const double complement_total_cost = cost_total_data[complement];
-			this_cost = cost_domain::contraction_cost_from_weights(
+			this_cost = merge_cost(
 			    this_weight, sub_weight, complement_weight);
 			if constexpr (HasCostCap) {
 				const double accept_threshold = total_calculated ? total_best : soft_cost_cap;
@@ -403,10 +420,10 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 	}
 }
 
-template <bool HasCostCap, bool Connected>
+template <bool HasCostCap, bool Connected, typename MergeCost>
 void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double randomness,
                                                std::default_random_engine& R,
-                                               breadth_first_workspace& workspace) {
+                                               breadth_first_workspace& workspace, const MergeCost& merge_cost) {
 	int comb_size = workspace.comb_size;
 	auto* cost_total_data = workspace.cost_total_rec.data();
 	auto* weight_data = workspace.weight_rec.data();
@@ -423,9 +440,12 @@ void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double
 	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size + 1e-5);
 	const double random_scale =
 	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
+	unsigned polled = 0;
 	for (int s = 4; s <= size; ++s) {
 		total = (1 << s) - 1;
 		while (total < comb_size) {
+			if (workspace.deadline && (++polled % 128 == 0 || s + 3 >= size))
+				detail::check_exact_deadline(workspace.deadline);
 			if constexpr (Connected) {
 				if (!check_connected(total, neighbor_data)) {
 					next_same_popcount_mask(total);
@@ -458,7 +478,7 @@ void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double
 					const double complement_weight = weight_data[complement];
 					const double sub_total_cost = cost_total_data[sub];
 					const double complement_total_cost = cost_total_data[complement];
-					this_cost = cost_domain::contraction_cost_from_weights(
+					this_cost = merge_cost(
 					    this_weight, sub_weight, complement_weight);
 					if constexpr (HasCostCap) {
 						const double accept_threshold =
@@ -517,38 +537,43 @@ void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double
 	}
 }
 
-template <bool HasCostCap, bool Connected>
+template <bool HasCostCap, bool Connected, typename MergeCost>
 void run_breadth_first_inner(const std::vector<double>& weight, int size, double cost_cap,
                              double randomness, std::default_random_engine& R,
-                             breadth_first_workspace& workspace) {
+                             breadth_first_workspace& workspace, const MergeCost& merge_cost) {
 	workspace.reset(size);
 	precompute_weight_rec(weight, size, workspace.comb_size, workspace.incident_sum,
 	                      workspace.weight_rec);
 	if constexpr (Connected)
 		build_neighbor_masks(weight, size, workspace.comb_size, workspace.neighbor);
-	run_breadth_first_pair_triple<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace);
+	run_breadth_first_pair_triple<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace, merge_cost);
 	if (size <= 16)
 		run_breadth_first_cached_split_kernel<HasCostCap, Connected>(size, cost_cap, randomness, R,
-		                                                             workspace);
+		                                                             workspace, merge_cost);
 	else
 		run_breadth_first_on_the_fly_split_kernel<HasCostCap, Connected>(size, cost_cap, randomness,
-		                                                                 R, workspace);
+		                                                                 R, workspace, merge_cost);
 }
 
-// Dispatch runtime flags to compile-time HasCostCap / Connected instances.
+// Keep the FLOP-only merge arithmetic branch-free when no transfer objective is used.
+inline constexpr auto exact_flop_cost = [](double out, double left, double right) {
+	return cost_domain::contraction_cost_from_weights(out, left, right);
+};
+
+template <typename MergeCost = decltype(exact_flop_cost)>
 inline void run_breadth_first(const std::vector<double>& weight, int size, bool connected,
                               double cost_cap, double randomness, std::default_random_engine& R,
-                              breadth_first_workspace& workspace) {
+                              breadth_first_workspace& workspace, const MergeCost& merge_cost = exact_flop_cost) {
 	if (cost_cap >= 0.) {
 		if (connected)
-			run_breadth_first_inner<true, true>(weight, size, cost_cap, randomness, R, workspace);
+			run_breadth_first_inner<true, true>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
 		else
-			run_breadth_first_inner<true, false>(weight, size, cost_cap, randomness, R, workspace);
+			run_breadth_first_inner<true, false>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
 	} else {
 		if (connected)
-			run_breadth_first_inner<false, true>(weight, size, cost_cap, randomness, R, workspace);
+			run_breadth_first_inner<false, true>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
 		else
-			run_breadth_first_inner<false, false>(weight, size, cost_cap, randomness, R, workspace);
+			run_breadth_first_inner<false, false>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
 	}
 }
 

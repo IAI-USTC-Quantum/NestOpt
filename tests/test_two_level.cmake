@@ -20,7 +20,7 @@ endfunction()
 file(WRITE "${WORK}/fresh.option"
 	"mode a new\ntensor_file a ${TENSOR}\noutput_prefix a ${WORK}/fresh\nstep_1 i 2\n${parameters}")
 run_example(fresh)
-file(STRINGS "${WORK}/fresh.option" defaults REGEX "^preprocess[ \t]+a[ \t]+aggressive$")
+file(STRINGS "${WORK}/fresh.option" defaults REGEX "^preprocess[ \t]+a[ \t]+unbounded$")
 if(NOT defaults)
 	message(FATAL_ERROR "two-level preprocessing should be enabled by default")
 endif()
@@ -96,7 +96,7 @@ endif()
 
 foreach(builder IN ITEMS random rcc)
 	file(WRITE "${WORK}/${builder}_trials.option"
-		"mode a new\ntensor_file a ${TENSOR}\noutput_prefix a ${WORK}/${builder}_trials\nstep_1 i 2\n${parameters}builder a ${builder}\nbuild_trials i 3\nmax_cluster_size i 4\ncluster_beta d 3\nseed_beta d 0\nsingleton_merge_beta d 100\npreprocess a aggressive\n")
+		"mode a new\ntensor_file a ${TENSOR}\noutput_prefix a ${WORK}/${builder}_trials\nstep_1 i 2\n${parameters}builder a ${builder}\nbuild_trials i 3\nmax_cluster_size i 4\ncluster_beta d 3\nseed_beta d 0\nsingleton_merge_beta d 100\npreprocess a unbounded\n")
 	run_example(${builder}_trials)
 	file(STRINGS "${WORK}/${builder}_trials.csv" rows)
 	list(GET rows -1 last)

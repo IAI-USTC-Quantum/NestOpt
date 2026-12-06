@@ -96,7 +96,7 @@ class CsvReader {
 			trial_ = 0;
 		}
 		if (best_attempt == row.attempt)
-			scope_best_ = h::BestRecord{row.run, row.component, row.attempt, cost, weight, elapsed};
+			scope_best_ = h::BestRecord{row.run, row.component, h::u32(row.attempt), cost, weight, elapsed};
 		if (!scope_best_ || scope_best_->attempt != best_attempt ||
 		    scope_best_->cost != best_cost || scope_best_->weight != best_weight)
 			throw std::runtime_error("best summary does not match its original attempt");
@@ -255,6 +255,30 @@ void dump(const fs::path& binary, const fs::path& csv) {
 	std::ofstream output(csv);
 	output.exceptions(std::ios::badbit | std::ios::failbit);
 	output << std::setprecision(17);
+	if (reader.kind == h::Kind::sa) {
+		output << "event,run,step,total_steps,temperature,proposed,accepted,cost_log10,best_cost_log10,component,elapsed_s,weight_log10,phase\n";
+		h::Record row;
+		std::optional<std::pair<std::uint32_t, std::uint32_t>> scope;
+		std::uint64_t previous_steps = 0, last_attempt = 0;
+		while (reader.next(row)) {
+			const auto next_scope = std::pair{row.run, row.component};
+			if (scope != next_scope) {
+				previous_steps = scope && scope->first == row.run ? previous_steps + last_attempt : 0;
+				scope = next_scope;
+			}
+			output << h::sa_events[static_cast<unsigned>(row.event)] << ',' << row.run << ',' << row.attempt << ','
+			       << previous_steps + row.attempt << ',' << row.temperature << ',' << row.proposed << ','
+			       << row.accepted << ',' << row.cost << ',';
+			// Best is not stored per sample; only the selected final state is known here.
+			if (row.event == h::SaEvent::best) output << row.cost;
+			else output << "nan";
+			output << ',' << row.component << ',' << row.elapsed << ',' << row.weight << ','
+			       << h::sa_phases[static_cast<unsigned>(row.phase)] << '\n';
+			last_attempt = row.attempt;
+		}
+		output.close();
+		return;
+	}
 	output << "step,cost_log10,weight_log10,run,component,elapsed_s,accepted";
 	if (reader.kind == h::Kind::nlo)
 		output << ",window,before_cost_log10,proposed_cost_log10,other_cost_log10";

@@ -38,6 +38,13 @@ ctest --preset profile
 
 这个例子优化随库提供的 12×12 PEPS 网络，结果写入 `output/one_level` 前缀的文件。
 
+希望只给张量网络和时间预算时，可用单核 solver：`./build-profile/solver.out tn/peps24_24.txt 30 1 result.tree`（秒、seed、输出树）。
+预算至少 1 秒，包含 bounded 预处理、一次随机 Greedy 建树和搜索。约化后不足 20 个张量时直接精确搜索；
+如预算耗尽则返回已有树并标记 `exact=time_limit`。其余情况先在当前树上跑 1,000 次恒温 `T=1` 旋转测速，再从测速末态降温。
+SA-fast 最多使用剩余时间的一半，降温步数不超过 `round(n^3/5)`，没有四分之一档下限；末尾在 `T=0.05` 最多跑 10,000 步并取 best。
+剩余时间给 LO/NLO。整树 SA 结束后，含 240–359 个张量的约化连通分量直接用 200 窗口。含 360–479 或至少 480 个张量的分量先用 NLO(100,6)，分别最多跑 40、80 秒；还有时间就从已找到的最好树继续，分别切换到 300、400 窗口。
+对目标大小为 `N` 的这三档大窗口，每棵候选树先在 `T=1` 做 `5000*N` 次旋转尝试，再用同样的尝试数降温至 `T=0.05`。从降温末态接着做 LO：200 窗口用 6,000 步 LO(8)，300 窗口用 4,000 步 LO(10)，400 窗口用 2,000 步 LO(12)。各档参数及 C++ 接口见 [solver.hpp](include/nestopt/solver.hpp)。程序在 stderr 报告 SA 步数及每段优化的候选尝试数、耗时和最好 cost，不自动重启。
+
 内部计算默认使用 `LINEAR`。需要对数计算时，将配置、构建和测试的 preset 换成 `profile-log`，可执行文件位于 `build-profile-log/`。无论内部采用哪种方式，都可以读取两种 scale 的输入文件。
 
 GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本机专用指令，在配置命令中加入 `-DNESTOPT_ENABLE_NATIVE_FAST_MATH=OFF`。特别是准备把二进制程序放到其他 CPU 上运行时，应关闭这个选项。
@@ -64,7 +71,22 @@ GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本�
 ./build-profile/two_level.out examples/two_level.option
 ```
 
-两个程序新建任务时默认使用 aggressive 预处理，并优化预处理后的窗口，保留已经固定的缩并。load 和 resume 配置采用相同的优化参数；加载缩并顺序不恢复预处理分组，完整快照续算则保留分组。这些配置用于实际优化，不是短流程检查。只想快速检查时，可以减少步数或设置 `time_limit_s`。
+两个程序新建任务时默认使用 unbounded 预处理，并优化预处理后的窗口，保留已经固定的缩并。load 和 resume 配置采用相同的优化参数；加载缩并顺序不恢复预处理分组，完整快照续算则保留分组。这些配置用于实际优化，不是短流程检查。只想快速检查时，可以减少步数或设置 `time_limit_s`。
+
+### 乘法数与读写量的联合优化试验
+
+`transfer.out` 从给定的连通缩并树开始跑 LO 或 NLO。对每次缩并 `A,B -> C`，
+分数为乘法数加 `alpha * (3*size(A) + 3*size(B) + size(C))`，其中大小按元素数计。
+这是假定两个输入都复制一次的估计，并非 GPU 上的实测读写量。输出树按这个分数
+取历史最好，包含起点；设 `alpha=0` 即为纯乘法数对照。随后两个参数是 seed 和秒数。
+
+```sh
+./build-profile/transfer.out network.txt start.tree lo.tree 152.78 1 100 lo 16
+./build-profile/transfer.out network.txt start.tree nlo.tree 152.78 1 100 nlo 100 6 25000
+./build-profile/transfer.out network.txt nlo.tree continued.tree 152.78 1 100 nlo-sa 200 10 1000000 4000
+```
+
+第三条命令在每个候选窗口内先做 100 万次恒温 `T=1` 的旋转，SA 按局部乘法数接受，再从其末态做 4000 步 LO(10)。LO 和外层 NLO 都使用联合目标。
 
 ### 模拟退火
 
@@ -88,17 +110,17 @@ GCC 和 Clang 默认使用 `-Ofast -march=native`。要禁用 fast-math 和本�
 | `sa_warmup_steps` | 在初温保持的尝试数，包含在总步数内 | 0 |
 | `sa_hold_steps` | 降温后在末温继续运行的尝试数，包含在总步数内 | 0 |
 | `sa_energy` | 接受概率按当前区域的总 FLOPs（`global`）或改变的两次缩并的 FLOPs 之和（`local`）计算，两者均取 log10 | global |
-| `sa_return_state` | `best` 跟踪全过程最好树并在最后恢复；`terminal` 不跟踪或备份 best，返回末态 | best |
+| `sa_return_state` | `best` 仅在末温保持阶段跟踪并恢复最好树；`terminal` 不跟踪或备份 best，返回末态 | best |
 | `sa_output` | 是否输出进度 | 1 |
-| `log_interval_steps` | 正值表示在各阶段内每 N 次尝试采样，另记录阶段端点 | 0 |
+| `log_interval_steps` | 正值表示在各阶段内每 N 次尝试采样，另记录阶段端点 | 100000 |
 | `sa_save_interval_s` | 按时间覆盖保存当前 `.checkpoint.tree`；0 关闭周期保存 | 0 |
-| `sa_save_phase_trees` | 保存完成阶段的 `.warm.tree`、`.cool.tree`、`.hold.tree` 及最后的 `.terminal.tree`，均在恢复 best 之前 | 0 |
+| `sa_save_phase_trees` | 降温前后保存 `.warm.tree`、`.cool.tree`，末温段完成后保存 `.hold.tree`、`.terminal.tree`，均为恢复 best 前的当前树 | 1 |
 | `time_limit_s` | 可选的时间上限，单位秒；0 表示按步数跑完 | 0 |
 | `sa_connected` | 新形成的两个局部缩并是否都要求有公共 index | 1 |
 
-降温步数为 `sa_total_steps - sa_warmup_steps - sa_hold_steps`。没有预热时，降温段包含初末温两个端点，只有一次尝试时用初温；有预热时，降温段从初温往下降一档开始。第三段保持末温继续运行，步数为 0 的阶段跳过。时间上限可提前终止任一阶段，但不改变温程。各阶段分别在需要 SA 的分量间按大小平方加权并保底；直接做 exact 或无需优化的分量不占旋转步数。默认到全部阶段结束才恢复全过程 best。选择 `terminal` 不做 best 备份；配合局域能量时，累计 cost 缓存只在输出、保存或返回时修复。
+降温步数为 `sa_total_steps - sa_warmup_steps - sa_hold_steps`。没有预热时，降温段包含初末温两个端点，只有一次尝试时用初温；有预热时，降温段从初温往下降一档开始。第三段保持末温继续运行，步数为 0 的阶段跳过。时间上限可提前终止任一阶段，但不改变温程。各阶段分别在需要 SA 的分量间按大小平方加权并保底；直接做 exact 或无需优化的分量不占旋转步数。高温和降温阶段不跟踪、不恢复 best。选择 `best` 时，仅从末温段入口开始跟踪 best，并在末温段结束后恢复；若末温段没有运行，返回当前树，结果标为 `terminal`。局域能量模式下，不跟踪 best 的阶段只在输出、保存或返回时修复累计 cost 缓存。阶段文件保存当前树；预热步数为 0 时，`.warm.tree` 保存降温前的输入树。
 
-从 snapshot 续算会从保存的树开始新一轮退火。CSV 记录初态、周期采样及最终选取的 `best` 或 `terminal`；`step` 是当前分量的旋转尝试数，`total_steps` 是本次 run 的累计尝试数。`.annealing.tsv` 记录初始、最优和最终 cost、旋转统计、最优步数、搜索用时、time-to-best 及返回策略；未跟踪的 best cost 写为 `nan`。输出和保存独立控制，关闭进度不关闭最终结果文件。默认参数是运行示例，不代表 benchmark 已调优。
+从 snapshot 续算会从保存的树开始新一轮退火。二进制 `.bin` 记录初态、周期采样、阶段端点及最终选取的 `best` 或 `terminal`，每条采样立即刷新。尝试数用 uint32，当前 log10 cost、weight、累计时间及温度用 float32，并保留阶段、事件及 proposal/acceptance 标记，不重复记录 best。读取器跨分量累加得到 `total_steps`，见[格式与读取工具](docs/output_format.md)。`.annealing.tsv` 保留全精度初始、最优和最终 cost、旋转统计、最优步数、搜索用时、time-to-best 及返回策略；未跟踪的 best cost 写为 `nan`。输出和保存独立控制，关闭进度不关闭最终结果文件。默认参数是运行示例，不代表 benchmark 已调优。
 
 ### 不连通网络
 
@@ -188,7 +210,7 @@ size_0               i 16
 step_0               i 10000
 randomness           d 0.01
 exact_connected      l 1
-preprocess           a aggressive
+preprocess           a unbounded
 ```
 
 通用参数：
@@ -215,11 +237,11 @@ preprocess           a aggressive
 | `randomness` | 精确求解器使用的随机量 | 0.01 |
 | `exact_connected` | 精确求解器是否要求连通缩并 | 1 |
 | `require_connected_output` | 要求分量分离的树，先整理顶部，再分别优化分量；0 使用不受限的整树搜索 | 1 |
-| `preprocess` | 新建任务使用的预处理模式：`none`、`bounded` 或 `aggressive` | LO/NLO 为 `aggressive`；SA/Forest 为 `none` |
+| `preprocess` | 新建任务使用的预处理模式：`none`、`bounded` 或 `unbounded` | LO/NLO 为 `unbounded`；SA/Forest 为 `none` |
 | `time_limit_s` | 每次 restart 的总优化时间分配，单位秒；Forest 要求正值；LO、NLO 和 SA 中 0 表示不限制时间 | 0 |
 | `component_floor_fraction` | 在待优化分量间均分的保底时间比例，其余按 size 平方分配 | 0.1 |
 
-`none` 保持输入网络不变。`aggressive` 是原有的 tensor-size reduction heuristic。`bounded` 处理有一个或两个不同 tensor 邻居的 tensor。设它到目标方向和另一方向的 bond dimension 乘积分别为 $p$ 和 $q$，dangling legs 的维度乘积为 $o$，则只在 $q o \le p$ 时执行该步，数值判断保留很小的浮点容差。只有一个邻居时取 $q=1$，条件为 $o\le p$，因此包含没有 dangling leg 的初态张量；只有维度为 1 的 bond 不算连通吸收。在 dense-FLOP 模型下，每个固定 contraction 对全局最优总 cost 造成的可能劣化不超过该步本身的 cost；它不保证保留无约束的全局最优树。
+`none` 保持输入网络不变。`unbounded` 是原有的 tensor-size reduction heuristic。`bounded` 处理有一个或两个不同 tensor 邻居的 tensor。设它到目标方向和另一方向的 bond dimension 乘积分别为 $p$ 和 $q$，dangling legs 的维度乘积为 $o$，则只在 $q o \le p$ 时执行该步，数值判断保留很小的浮点容差。只有一个邻居时取 $q=1$，条件为 $o\le p$，因此包含没有 dangling leg 的初态张量；只有维度为 1 的 bond 不算连通吸收。在 dense-FLOP 模型下，每个固定 contraction 对全局最优总 cost 造成的可能劣化不超过该步本身的 cost；它不保证保留无约束的全局最优树。
 
 例如，设置 `builder a rcc`、`build_trials i 8`，会先预处理一次，再从相同的预处理结果生成 8 棵初始树，保留 cost 最低的一棵。四个 RCC 参数只在 `builder=rcc` 时使用。这些选项只控制 `mode=new` 的初始建树，不影响 `load`、`resume`，也不改变两层程序内部的随机重建和 `optimizer_trial`。五个程序共用的参数读取、校验、建树和加载、restart 策略、结果文件输出集中在 [run_common.hpp](source/run_common.hpp)；专有参数、优化循环和曲线格式仍留在各自的 `.cpp` 中。`size_0`、`step_0`、`randomness` 和 `exact_connected` 只适用于 LO/NLO；SA 按上面给出的总旋转尝试数降温，Forest 使用自己的局部求解配置。
 
@@ -254,7 +276,7 @@ LO 和 NLO 默认记录每次候选尝试，包括拒绝的候选；开启间隔
 | --- | --- |
 | `<output_prefix>.tree` | 最终缩并顺序及被 slice 的 bond |
 | `<output_prefix>.snapshot` | 完整树和网络状态，包括预处理分组和 slicing 记录 |
-| `<output_prefix>.bin` | LO/NLO 二进制轨迹：显式尝试数，float32 的 log10 cost、weight 和时间 |
+| `<output_prefix>.bin` | LO/NLO/SA 二进制轨迹：显式尝试数，float32 的 log10 cost、weight 和时间；SA 另存温度和阶段 |
 | `<output_prefix>.best.tsv` | LO/NLO 最新 best 数值及遇到它的尝试数、时间 |
 | `<output_prefix>.csv` | 其余程序的优化曲线和用时；cost 和张量大小均以 log10 输出 |
 | `<output_prefix>.option` | 实际使用的参数，包括补上的默认值 |

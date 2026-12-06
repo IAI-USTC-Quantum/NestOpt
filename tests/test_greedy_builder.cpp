@@ -298,7 +298,7 @@ void test_agent_integration() {
 	require(frontier[0]->val.flat_inds == frozen.flat_inds && frontier[0]->val.contraction_cost == frozen.contraction_cost,
 	        "greedy changed a frozen effective leaf");
 	check_cost(tn, tree);
-	for (auto mode : {ct::PreprocessMode::bounded, ct::PreprocessMode::aggressive}) {
+	for (auto mode : {ct::PreprocessMode::bounded, ct::PreprocessMode::unbounded}) {
 		TestTree preprocessed(tn);
 		preprocessed.agent.build_tree(ct::Preprocess<int>{mode}, builder, batched, 3);
 		check_cost(tn, preprocessed);

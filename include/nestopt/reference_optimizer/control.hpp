@@ -13,10 +13,17 @@ namespace nestopt {
 struct StopCondition {
 	std::optional<std::size_t> max_steps;
 	std::optional<double> time_limit_s;
+	std::optional<TIMER::BudgetTimer::TimePoint> deadline{};
 
 	TIMER::BudgetTimer start() const {
-		auto timer = time_limit_s ? TIMER::BudgetTimer(*time_limit_s) : TIMER::BudgetTimer();
-		timer.start();
+		auto limit = time_limit_s;
+		const auto now = TIMER::BudgetTimer::Clock::now();
+		if (deadline) {
+			const auto remaining = std::max(0., std::chrono::duration<double>(*deadline - now).count());
+			limit = limit ? std::min(*limit, remaining) : remaining;
+		}
+		auto timer = limit ? TIMER::BudgetTimer(*limit) : TIMER::BudgetTimer();
+		timer.start(now);
 		return timer;
 	}
 	bool reached(std::size_t steps, const TIMER::BudgetTimer& timer) const {

@@ -76,7 +76,7 @@
 输出：P4；完整劣化界
 外部材料：基于单步定理的推导
 
-[P5] Aggressive
+[P5] Unbounded
 位置：1.5
 父节点：P
 任务：说明不限制邻居数的吸收规则，以及为何不能直接套用 bounded 的证明。
@@ -85,7 +85,7 @@
 呈现层级：节
 预计形式：文字与判定公式
 输入：P2、P4
-输出：P5；Aggressive 判据
+输出：P5；Unbounded 判据
 外部材料：include/nestopt/preprocess/preprocess.hpp
 
 [B] Builder

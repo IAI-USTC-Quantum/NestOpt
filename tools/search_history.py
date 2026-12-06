@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read LO/NLO binary trajectories without recreating the large CSV files."""
+"""Read LO/NLO/SA binary trajectories without recreating CSV files."""
 
 import argparse
 import csv
@@ -9,7 +9,11 @@ import struct
 
 HEADER = struct.Struct("<8sIIII")
 BLOCK = struct.Struct("<IIII")
-RECORDS = {1: struct.Struct("<IfffB"), 2: struct.Struct("<IfffBIf")}
+SA_BLOCK64 = struct.Struct("<IIQI")
+SA_RECORD64 = struct.Struct("<QfffBfBBB")
+RECORDS = {1: struct.Struct("<IfffB"), 2: struct.Struct("<IfffBIf"), 3: struct.Struct("<IfffBfBBB")}
+SA_PHASES = ("none", "warm", "cool", "hold")
+SA_EVENTS = ("start", "update", "exact", "best", "terminal")
 
 
 def iter_records(path):
@@ -18,18 +22,25 @@ def iter_records(path):
         if len(data) != HEADER.size:
             raise ValueError("truncated history header")
         magic, version, kind, trials, reserved = HEADER.unpack(data)
-        if magic != b"NSTLOG2\0" or version != 2 or kind not in RECORDS or reserved:
+        wide = magic == b"NSTLOG3\0" and version == 3 and kind == 3
+        legacy = magic == b"NSTLOG2\0" and version == 2 and kind in RECORDS
+        if not (wide or legacy) or reserved:
             raise ValueError("unsupported history format")
-        layout = RECORDS[kind]
+        layout = SA_RECORD64 if wide else RECORDS[kind]
+        block = SA_BLOCK64 if wide else BLOCK
         scope = None
         minimum = 0
-        while data := stream.read(BLOCK.size):
-            if len(data) != BLOCK.size:
+        first_record = True
+        previous_steps = last_attempt = 0
+        while data := stream.read(block.size):
+            if len(data) != block.size:
                 raise ValueError("truncated block header")
-            run, component, first, count = BLOCK.unpack(data)
+            run, component, first, count = block.unpack(data)
             if scope != (run, component):
+                previous_steps = previous_steps + last_attempt if scope and scope[0] == run else 0
                 scope = (run, component)
                 minimum = 0
+                first_record = True
             if not 1 <= count <= 256 or first < minimum:
                 raise ValueError("invalid history block")
             data = stream.read(count * layout.size)
@@ -37,7 +48,7 @@ def iter_records(path):
                 raise ValueError("truncated history block")
             for position, values in enumerate(layout.iter_unpack(data)):
                 attempt, cost, weight, elapsed, accepted = values[:5]
-                if (attempt < minimum or (minimum == 0 and attempt != 0) or
+                if (attempt < minimum or (first_record and attempt != 0) or
                         (position == 0 and attempt != first) or accepted not in (0, 1)):
                     raise ValueError("invalid attempt or acceptance flag")
                 row = dict(attempt=attempt, step=attempt, cost_log10=cost, weight_log10=weight,
@@ -48,7 +59,15 @@ def iter_records(path):
                     row.update(window=window, other_cost_log10=other,
                                before_cost_log10=other if accepted else cost,
                                proposed_cost_log10=cost if accepted else other)
-                minimum = attempt + 1
+                if kind == 3:
+                    temperature, proposed, phase, event = values[5:]
+                    if proposed not in (0, 1) or phase >= len(SA_PHASES) or event >= len(SA_EVENTS):
+                        raise ValueError("invalid SA flags")
+                    row.update(temperature=temperature, proposed=proposed, phase=SA_PHASES[phase],
+                               event=SA_EVENTS[event], total_steps=previous_steps + attempt)
+                minimum = attempt + (0 if kind == 3 else 1)
+                first_record = False
+                last_attempt = attempt
                 yield row
 
 

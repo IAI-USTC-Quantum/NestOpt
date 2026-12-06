@@ -1,9 +1,9 @@
-# LO/NLO Binary Search History (Version 2)
+# Binary Search History (LO/NLO Version 2, SA Version 3)
 
-`one_level.out` and `two_level.out` write `<output_prefix>.bin`. Optimizer
+`one_level.out`, `two_level.out` and `simulated_annealing.out` write `<output_prefix>.bin`. Optimizer
 calculations, acceptance decisions, best-tree tracking, and existing tree saves
 retain their original precision and behavior. Only the trajectory's cost,
-weight, and time are rounded to IEEE-754 float32. Other drivers retain their
+weight, time, and SA temperature are rounded to IEEE-754 float32. Other drivers retain their
 existing output formats.
 
 ## Trajectory Records
@@ -12,7 +12,7 @@ All values are little-endian without padding:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `attempt` | uint32 | Actual cumulative candidate attempts within this run/component, not the row number |
+| `attempt` | uint32 for LO/NLO; uint64 for SA v3 | Actual cumulative candidate attempts within this run/component, not the row number |
 | `cost_log10` | float32 | Current full-tree contraction cost after acceptance/rejection |
 | `weight_log10` | float32 | Weight of the current tree |
 | `elapsed_s` | float32 | Cumulative optimization time within the restart |
@@ -32,7 +32,7 @@ before = other_cost if accepted else current_cost
 proposed = current_cost if accepted else other_cost
 ```
 
-There are **no best-related fields in trajectory records**. The default is to
+There are **no best-related fields in trajectory records**. For LO/NLO the default is to
 record every attempt. Set `log_interval_steps i N` to sample every N attempts;
 `log_interval_s d S` additionally imposes a minimum time between samples.
 The initial and final states are always recorded. Sampling does not change
@@ -43,7 +43,7 @@ cannot in general be reconstructed from a sampled history and are not returned.
 
 ## Latest Best
 
-`<output_prefix>.best.tsv` contains a header and **one numeric best record**:
+For LO/NLO, `<output_prefix>.best.tsv` contains a header and **one numeric best record**:
 
 `run`, `component`, `best_attempt`, `best_cost_log10`, `best_weight_log10`, `best_elapsed_s`.
 
@@ -62,11 +62,37 @@ best curve. The separate best record retains the actual full-precision best.
 ## Container and Reading
 
 The 24-byte file header is `<8sIIII`: magic `NSTLOG2\0`, version 2, kind
-(1 = LO, 2 = NLO), `optimizer_trial` (0 for LO or unknown), reserved 0.
+(1 = LO, 2 = NLO, 3 = SA), `optimizer_trial` (0 for LO/SA or unknown), reserved 0.
 Each block has `<IIII`: run, component, first attempt, record count, followed by
 1 to 256 records. Attempt numbers must start at zero in each scope and strictly
-increase; they need not be consecutive. Readers reject truncated blocks.
+increase for LO/NLO; they need not be consecutive. SA permits equal attempt numbers
+for an exact update or final best restoration. Readers reject truncated blocks.
 Version 1 is rejected rather than silently interpreted as this layout.
+New SA files instead use magic `NSTLOG3\0`, version 3, kind 3, with the same
+24-byte file header. Their block header is `<IIQI` (20 bytes): run, component,
+uint64 first attempt, record count. Both readers still accept all version-2 files;
+LO/NLO writers retain version 2 unchanged.
+
+### SA Records
+
+SA appends `temperature` (float32), `proposed` (uint8), `phase` (uint8), and
+`event` (uint8). Version 3 uses a uint64 attempt and **28-byte** records
+(`<QfffBfBBB`); legacy version 2 uses **24 bytes** (`<IfffBfBBB`).
+Phases are 0 = none, 1 = warm, 2 = cool, 3 = hold. Events are 0 = start,
+1 = update, 2 = exact, 3 = selected best, 4 = selected terminal.
+An acceptance/proposal flag describes that sampled rotation, not the entire
+interval since the previous sample. Endpoints without a sampled rotation use zero flags.
+
+The default sampling interval is 100,000 attempts within each stage, with
+stage endpoints also recorded. Each sample is flushed immediately, using a
+one-record block (48 bytes including its version-3 block header). The final selected
+state is a separate event at the final attempt number, not an extra rotation.
+The reader reconstructs `total_steps` by accumulating completed component attempts.
+Only the low-temperature hold tracks best; `.annealing.tsv` retains its
+full-precision best cost, best attempt, and time-to-best, separately from the
+float32 trajectory. `.tree` and `.snapshot` contain the selected final tree.
+SA step options (`sa_total_steps`, `sa_warmup_steps`, `sa_hold_steps`) accept
+signed 64-bit integers using option type `q`; existing type `i` inputs are promoted.
 
 ```sh
 python tools/search_history.py result/lo.bin

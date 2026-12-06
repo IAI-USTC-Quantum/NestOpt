@@ -93,6 +93,79 @@ def main():
         assert [r["attempt"] for r in history.iter_records(sparse)] == [0, 4294967295]
         command(build / "search_history.out", "dump", sparse, work / "sparse.csv")
 
+        # Both legacy SA records and new multi-billion-attempt records remain readable.
+        for wide in (False, True):
+            last = 14_720_000_000 if wide else 4_294_967_295
+            version = 3 if wide else 2
+            layout = history.SA_RECORD64 if wide else history.RECORDS[3]
+            block = history.SA_BLOCK64 if wide else history.BLOCK
+            path = work / f"sa_sparse_{version}.bin"
+            path.write_bytes(history.HEADER.pack(f"NSTLOG{version}\0".encode(), version, 3, 0, 0) +
+                             block.pack(0, 0, 0, 1) + layout.pack(0, 10., 5., 0., 0, 1., 0, 1, 0) +
+                             block.pack(0, 0, last, 1) + layout.pack(last, 9., 4., 5000., 1, .05, 1, 3, 3))
+            assert [r["attempt"] for r in history.iter_records(path)] == [0, last]
+            command(build / "search_history.out", "dump", path, path.with_suffix(".csv"))
+            with path.with_suffix(".csv").open() as stream:
+                assert [int(r["step"]) for r in csv.DictReader(stream)] == [0, last]
+
+        # SA's selected final state can share an attempt number with the live endpoint.
+        sa_paths = []
+        for stride in (1, 16):
+            prefix = work / f"sa_{stride}"
+            option = prefix.with_suffix(".option")
+            option.write_text(f"mode a new\ntensor_file a {ROOT / 'tn/peps12_12.txt'}\n"
+                              f"output_prefix a {prefix}\nseed i 7\nsa_energy a local\n"
+                              "sa_initial_temperature d 0.8\nsa_final_temperature d 0.05\n"
+                              "sa_warmup_steps i 21\nsa_hold_steps i 37\nsa_total_steps i 139\n"
+                              f"log_interval_steps i {stride}\n")
+            command(build / "simulated_annealing.out", option)
+            assert not prefix.with_suffix(".csv").exists()
+            rows = list(history.iter_records(prefix.with_suffix(".bin")))
+            expected, offset = [0], 0
+            for steps in (21, 81, 37):
+                expected.extend(offset + step for step in range(stride, steps, stride))
+                offset += steps
+                expected.append(offset)
+            assert [row["attempt"] for row in rows] == expected + [139]
+            assert rows[-1]["event"] == "best" and rows[-1]["phase"] == "hold"
+            assert all(row["total_steps"] == row["attempt"] for row in rows)
+            assert not any(key.startswith("best") for row in rows for key in row)
+            assert prefix.with_suffix(".bin").stat().st_size == 24 + len(rows) * (20 + 28)
+            with prefix.with_suffix(".annealing.tsv").open() as stream:
+                summary, = csv.DictReader(stream, delimiter="\t")
+            assert 102 <= int(summary["best_step"]) <= 139
+            assert rows[-1]["cost_log10"] == struct.unpack("<f", struct.pack("<f", float(summary["best_cost_log10"])))[0]
+            command(build / "search_history.out", "dump", prefix.with_suffix(".bin"), prefix.with_suffix(".csv"))
+            with prefix.with_suffix(".csv").open() as stream:
+                decoded = list(csv.DictReader(stream))
+            assert [(int(r["step"]), r["event"], r["phase"], float(r["cost_log10"])) for r in decoded] == [
+                (r["step"], r["event"], r["phase"], r["cost_log10"]) for r in rows]
+            broken = work / f"sa_truncated_{stride}.bin"
+            broken.write_bytes(prefix.with_suffix(".bin").read_bytes()[:-1])
+            command(build / "search_history.out", "dump", broken, broken.with_suffix(".csv"), ok=False)
+            try:
+                list(history.iter_records(broken))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("truncated SA record accepted")
+            sa_paths.append(prefix)
+        for suffix in (".tree", ".run0.component0.warm.tree", ".run0.component0.cool.tree",
+                       ".run0.component0.terminal.tree"):
+            assert Path(str(sa_paths[0]) + suffix).read_bytes() == Path(str(sa_paths[1]) + suffix).read_bytes()
+
+        # Parse the longest production schedule without executing billions of rotations.
+        prefix = work / "sa_long_limit"
+        option = prefix.with_suffix(".option")
+        option.write_text(f"tensor_file a {ROOT / 'tn/peps12_12.txt'}\noutput_prefix a {prefix}\n"
+                          "sa_energy a local\nsa_warmup_steps q 1280000000\n"
+                          "sa_total_steps q 14720000000\nsa_hold_steps q 640000000\n"
+                          "sa_initial_temperature d 1\nsa_final_temperature d 0.05\n"
+                          "time_limit_s d 0.02\nlog_interval_steps i 1000\n")
+        command(build / "simulated_annealing.out", option)
+        rows = list(history.iter_records(prefix.with_suffix(".bin")))
+        assert rows[-1]["attempt"] < 14_720_000_000 and rows[-1]["event"] == "terminal"
+
         for method, executable, steps, settings in (
                 ("lo", "one_level.out", 47, "size_0 i 6\nstep_0 i 47\n"),
                 ("nlo", "two_level.out", 13, "size_0 i 4\nstep_0 i 20\nsize_1 i 20\nstep_1 i 13\n")):
@@ -121,7 +194,7 @@ def main():
             point = runs[1][1][runs[1][2]["best_attempt"]]
             assert struct.unpack("<f", struct.pack("<f", runs[1][2]["best_elapsed_s"]))[0] == point["elapsed_s"]
         assert not list(work.glob("*.partial.*"))
-    print("PASS: LO/NLO conversion, safe deletion, best metadata, uint32 sparse attempts, native sampling and unchanged trees")
+    print("PASS: LO/NLO conversion, safe deletion, SA binary stages, sparse sampling and unchanged trees")
 
 
 if __name__ == "__main__":
