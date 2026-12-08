@@ -1,5 +1,7 @@
 # NestOpt
 
+[![Version v1.0](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.0) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 NestOpt searches for tensor-network contraction orders that require fewer scalar multiplications. Its core algorithm, **nested local optimization (NLO)**, randomly selects a large subtree of the current contraction tree and optimizes it as follows:
@@ -10,7 +12,7 @@ NestOpt searches for tensor-network contraction orders that require fewer scalar
 
 By accepting or rejecting the resulting candidate as a whole, NLO can replace a large subtree in a single update without solving it exactly.
 
-We compare the solvers end to end on four tensor networks. The first two are projected entangled-pair states (PEPS) on a 24 × 24 square lattice and a 10 × 10 × 10 cubic lattice. The other two come from quantum circuits: a 53-qubit Sycamore circuit with 16 cycles and an 83-qubit Zuchongzhi circuit with 32 cycles.
+We compare the solvers end to end on four tensor networks. The first two are projected entangled-pair states (PEPS): a 24 × 24 square lattice with bond dimension 4 and a 10 × 10 × 10 cubic lattice with bond dimension 2. The other two come from a 53-qubit Sycamore circuit with 16 cycles and an 83-qubit Zuchongzhi circuit with 32 cycles.
 
 On each network, we give NestOpt, Cotengra HyperOptimizer (with and without SA), and TNCO the same search time on one CPU core. Each point shows the percentage of 96 runs that return a tree meeting the contraction-cost target printed above its panel.
 
@@ -33,7 +35,7 @@ cmake --build --preset profile --target nestopt nestopt-slice nestopt-plan
 ./build-profile/nestopt tn/peps12_12.txt 5 > peps12.tree
 ```
 
-This gives NestOpt five seconds to find a contraction order for the supplied 12×12 PEPS. The order goes to `peps12.tree` ([tree file format](docs/usage.md#network-and-tree-formats)); the terminal reports `final_log10_F`, the base-10 logarithm of the scalar multiplication count for that order.
+This gives NestOpt five seconds to find a contraction order for the supplied 12×12 PEPS with bond dimension 4. The order goes to `peps12.tree` ([tree file format](docs/usage.md#network-and-tree-formats)); the terminal reports `final_log10_F`, the base-10 logarithm of the scalar multiplication count for that order.
 
 To run your own network, replace `tn/peps12_12.txt` with your [network file](tn/README.md#file-format) and `5` with a budget of at least one second. For a small input you can check by hand, see the [three-matrix example](examples/matrix_chain.txt). Run `./build-profile/nestopt --help` for the optional seed and output path.
 

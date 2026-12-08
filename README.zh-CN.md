@@ -1,5 +1,7 @@
 # NestOpt
 
+[![版本 v1.0](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.0) [![C++23](docs/badges/cpp.svg)](#快速开始) [![数据集：38 个张量网络](docs/badges/dataset.svg)](tn/README.zh-CN.md#数据列表)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 NestOpt 为张量网络寻找标量乘法次数更少的缩并顺序。其核心算法**嵌套局部优化（NLO）**从当前缩并树中随机选取一棵大子树，再按以下步骤优化它：
@@ -10,7 +12,7 @@ NestOpt 为张量网络寻找标量乘法次数更少的缩并顺序。其核心
 
 NLO 整体接受或拒绝候选树，因此一次更新就能替换一棵大子树，而不必精确求解整棵子树。
 
-我们在四个张量网络上比较求解器的端到端表现。前两个是投影纠缠对态（PEPS），一个定义在 24 × 24 的方格上，另一个定义在 10 × 10 × 10 的立方格上。后两个来自量子线路：53 比特、16 个周期的 Sycamore 线路，以及 83 比特、32 个周期的祖冲之线路。
+我们在四个张量网络上比较求解器的端到端表现。前两个是投影纠缠对态（PEPS）：24 × 24 的方格 PEPS，键维数为 4；10 × 10 × 10 的立方格 PEPS，键维数为 2。后两个来自量子线路：53 比特、16 个周期的 Sycamore 线路，以及 83 比特、32 个周期的祖冲之线路。
 
 在每个网络上，我们给 NestOpt、Cotengra HyperOptimizer（分别测试不加和加 SA 两种设置）和 TNCO 相同的单核搜索时间。每个数据点表示 96 次运行中，返回的缩并树达到该面板上方目标代价的比例。
 
@@ -33,7 +35,7 @@ cmake --build --preset profile --target nestopt nestopt-slice nestopt-plan
 ./build-profile/nestopt tn/peps12_12.txt 5 > peps12.tree
 ```
 
-这个例子给 NestOpt 5 秒，为随库提供的 12×12 PEPS 寻找缩并顺序。结果写入 `peps12.tree`（[树文件格式](docs/usage.zh-CN.md#网络和树的格式)）；终端中的 `final_log10_F` 是这个顺序所需标量乘法次数的常用对数。
+这个例子给 NestOpt 5 秒，为随库提供的 12×12 方格 PEPS（键维数为 4）寻找缩并顺序。结果写入 `peps12.tree`（[树文件格式](docs/usage.zh-CN.md#网络和树的格式)）；终端中的 `final_log10_F` 是这个顺序所需标量乘法次数的常用对数。
 
 要跑自己的网络，把 `tn/peps12_12.txt` 换成你的[网络文件](tn/README.zh-CN.md#文件格式)，把 `5` 换成时间预算（至少 1 秒）。要手算核对结果，可以用[三个矩阵相乘的例子](examples/matrix_chain.txt)。运行 `./build-profile/nestopt --help` 可查看如何指定随机种子和输出文件。
 

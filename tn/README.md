@@ -6,16 +6,16 @@ This directory contains 38 tensor networks for testing contraction-order optimiz
 
 ## Available Networks
 
-| Family | Filename | Available parameters | Count |
+| Family | Filename | Lattice size (L) or circuit cycles (c) | Count |
 | --- | --- | --- | --- |
-| 3D PEPS | `3dpeps<L>.txt` | L = 4, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 | 16 |
-| 2D PEPS | `peps<L>_<L>.txt` | L = 12, 16, 20, 24, 28, 32, 36, 40, 44, 48 | 10 |
-| Sycamore 53 | `sycamore53_<d>.txt` | d = 12, 16, 20, 24, 28, 32 | 6 |
-| Zuchongzhi 83 | `zuchongzhi83_<d>.txt` | d = 12, 16, 20, 24, 28, 32 | 6 |
+| 3D PEPS (bond dimension 2) | `3dpeps<L>.txt` | L = 4, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 | 16 |
+| 2D PEPS (bond dimension 4) | `peps<L>_<L>.txt` | L = 12, 16, 20, 24, 28, 32, 36, 40, 44, 48 | 10 |
+| Sycamore 53 | `sycamore53_<c>.txt` | c = 12, 16, 20, 24, 28, 32 | 6 |
+| Zuchongzhi 83 | `zuchongzhi83_<c>.txt` | c = 12, 16, 20, 24, 28, 32 | 6 |
 
 All bundled files use `log scale`, storing the log10 of each bond dimension. The library also supports the `linear scale` format described below. The input scale does not need to match the compile-time internal cost domain.
 
-The six Sycamore networks exclude the disconnected `INIT_3` initializer for the disabled qubit and its dimension-1 dangling index. This correction removes only the trivial factor 1; all other tensors and bond dimensions are unchanged. Compared with the earlier files, each network has one fewer tensor and bond. Tensor IDs after the removed initializer shift down by one; the remaining bond IDs do not change. Contraction trees saved for the earlier files must be remapped or rebuilt before use with these corrected networks.
+The six Sycamore networks exclude the disconnected `INIT_3` initializer for the disabled qubit and its index. This correction removes only the trivial factor 1; all other tensors and bond dimensions are unchanged. Compared with the earlier files, each network has one fewer tensor and bond. Tensor IDs after the removed initializer shift down by one; the remaining bond IDs do not change. Contraction trees saved for the earlier files must be remapped or rebuilt before use with these corrected networks.
 
 ## Running a Network
 

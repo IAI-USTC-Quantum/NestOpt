@@ -66,6 +66,8 @@
 !/docs/plan_format.zh-CN.md
 !/docs/usage.md
 !/docs/usage.zh-CN.md
+!/docs/badges/
+!/docs/badges/*.svg
 !/docs/figures/
 !/docs/figures/solver_success_rates.png
 
