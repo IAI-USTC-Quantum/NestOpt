@@ -32,7 +32,8 @@ inline std::vector<TreeNode*> slice_nodes(TreeNode* root) {
 // Compare D * C_after = affected_cost + D * unaffected_cost.
 // Sum both parts directly: subtracting affected_cost from the total can lose
 // the unaffected contractions when their costs differ by many orders of magnitude.
-inline int choose_slice(const std::vector<TreeNode*>& nodes, const FlatEdges& edges) {
+template <typename Visitor>
+void visit_slice_scores(const std::vector<TreeNode*>& nodes, const FlatEdges& edges, Visitor visit) {
 	std::vector<const TreeNode*> contractions;
 	std::vector<bool> present(edges.edge_weight.size(), false);
 	double max_cost = 0.;
@@ -52,8 +53,6 @@ inline int choose_slice(const std::vector<TreeNode*>& nodes, const FlatEdges& ed
 	for (const auto* node : contractions)
 		costs.push_back(std::pow(10.L, static_cast<long double>(cost_domain::to_log(node->val.this_cost)) - max_cost));
 
-	int best_edge = -1;
-	long double best_score = 0.;
 	for (std::size_t edge = 0; edge < edges.edge_weight.size(); ++edge) {
 		if (!present[edge] || edges.edge_weight[edge] <= cost_domain::weight_identity())
 			continue;
@@ -77,11 +76,19 @@ inline int choose_slice(const std::vector<TreeNode*>& nodes, const FlatEdges& ed
 			const auto b = std::log10(unaffected) + log_dimension;
 			score = std::max(a, b) + std::log1p(std::pow(10.L, -std::abs(a - b))) / std::log(10.L);
 		}
+		visit(static_cast<int>(edge), score);
+	}
+}
+
+inline int choose_slice(const std::vector<TreeNode*>& nodes, const FlatEdges& edges) {
+	int best_edge = -1;
+	long double best_score = 0.;
+	visit_slice_scores(nodes, edges, [&](int edge, long double score) {
 		if (best_edge == -1 || score < best_score) {
-			best_edge = static_cast<int>(edge);
+			best_edge = edge;
 			best_score = score;
 		}
-	}
+	});
 	if (best_edge == -1)
 		throw std::runtime_error("no unsliced edge with dimension greater than one");
 	return best_edge;

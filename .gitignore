@@ -46,8 +46,11 @@
 !/tests/test_cotengra.cmake
 !/tests/decode_history.cmake
 !/tests/test_search_history.py
+!/tests/test_solver_cli.cmake
+!/tests/test_workflow_cli.py
 !/examples/
 !/examples/*.option
+!/examples/matrix_chain.txt
 !/tn/
 !/tn/*.txt
 !/tn/README*.md
@@ -59,6 +62,12 @@
 !/docs/algorithms.md
 !/docs/algorithms.zh-CN.md
 !/docs/output_format.md
+!/docs/plan_format.md
+!/docs/plan_format.zh-CN.md
+!/docs/usage.md
+!/docs/usage.zh-CN.md
+!/docs/figures/
+!/docs/figures/solver_success_rates.png
 
 # Binary search-history readers and migration utility.
 !/tools/

@@ -17,21 +17,15 @@ All bundled files use `log scale`, storing the log10 of each bond dimension. The
 
 The six Sycamore networks exclude the disconnected `INIT_3` initializer for the disabled qubit and its dimension-1 dangling index. This correction removes only the trivial factor 1; all other tensors and bond dimensions are unchanged. Compared with the earlier files, each network has one fewer tensor and bond. Tensor IDs after the removed initializer shift down by one; the remaining bond IDs do not change. Contraction trees saved for the earlier files must be remapped or rebuilt before use with these corrected networks.
 
-## Using a Network in the Examples
+## Running a Network
 
-Select the network with `tensor_file` in an option file, for example:
-
-```text
-tensor_file a tn/peps12_12.txt
-```
-
-After building, run from the repository root:
+After the [Quick Start](../README.md#quick-start) build, pass the network directly to NestOpt:
 
 ```sh
-./build-profile/one_level.out examples/one_level.option
+./build-profile/nestopt tn/peps12_12.txt 5 > peps12.tree
 ```
 
-This configuration uses [peps12_12.txt](peps12_12.txt) by default. Change `tensor_file` to select another network; paths are relative to the directory where the program is run. The two-level optimizer accepts the same input format. See the [project README](../README.md) for parameters and output files.
+Replace the filename with another network and `5` with the search budget in seconds. The [individual optimizers](../docs/usage.md) read the same network format through their `tensor_file` option.
 
 ## File Format
 

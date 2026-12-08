@@ -17,21 +17,15 @@
 
 六个 Sycamore 网络已去除 disabled qubit 对应的独立初态节点 `INIT_3` 及其维度为 1 的悬空指标。这项修正只去掉平凡因子 1，其余张量及 bond 维度不变。相比旧文件，每个网络的 tensor 和 bond 数量各减少一个；被删节点之后的 tensor ID 减一，其余 bond ID 不变。旧文件对应的缩并树需要重新映射或重新生成，不能直接用于修正后的网络。
 
-## 在示例程序中使用
+## 运行一个网络
 
-在 option 文件中通过 `tensor_file` 选择网络，例如：
-
-```text
-tensor_file a tn/peps12_12.txt
-```
-
-完成编译后，从仓库根目录运行：
+按[快速开始](../README.zh-CN.md#快速开始)编译后，直接把网络文件传给 NestOpt：
 
 ```sh
-./build-profile/one_level.out examples/one_level.option
+./build-profile/nestopt tn/peps12_12.txt 5 > peps12.tree
 ```
 
-该配置默认使用 [peps12_12.txt](peps12_12.txt)。修改 `tensor_file` 即可选择其他网络，路径相对于运行程序时的目录。两层优化使用相同的输入格式，完整参数和输出说明见[项目 README](../README.zh-CN.md)。
+文件名可以替换成自己的网络，`5` 是搜索预算，单位为秒。[单独运行各优化器](../docs/usage.zh-CN.md)时，在配置文件中通过 `tensor_file` 指定相同格式的网络。
 
 ## 文件格式
 

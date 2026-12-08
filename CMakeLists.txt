@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(nestopt VERSION 0.9 LANGUAGES CXX)
+project(nestopt VERSION 1.0 LANGUAGES CXX)
 
 set(NESTOPT_UTILITIES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/utilities"
 	CACHE PATH "Path to utilities (defaults to the bundled copy)")
@@ -7,6 +7,7 @@ set(NESTOPT_NET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/net"
 	CACHE PATH "Path to net (defaults to the bundled copy)")
 set(NESTOPT_COST_DOMAIN "LINEAR" CACHE STRING "Cost domain: LINEAR or LOG")
 set_property(CACHE NESTOPT_COST_DOMAIN PROPERTY STRINGS LINEAR LOG)
+option(NESTOPT_BUILD_CLI "Build the nestopt, nestopt-slice, and nestopt-plan commands" ${PROJECT_IS_TOP_LEVEL})
 option(NESTOPT_BUILD_TESTS "Build library regression tests" ON)
 option(NESTOPT_BUILD_EXAMPLES "Build the optimization examples" ON)
 option(NESTOPT_ENABLE_NATIVE_FAST_MATH "Use -Ofast -march=native" ON)
@@ -54,6 +55,20 @@ if(NESTOPT_ENABLE_DEBUG_CHECKS)
 	)
 endif()
 
+if(NESTOPT_BUILD_CLI OR NESTOPT_BUILD_EXAMPLES)
+	# The public CLI and the legacy solver.out use the same compiled solver.
+	add_library(nestopt_solver_main OBJECT source/run_solver.cpp)
+	target_link_libraries(nestopt_solver_main PRIVATE nestopt::core)
+endif()
+if(NESTOPT_BUILD_CLI)
+	add_executable(nestopt $<TARGET_OBJECTS:nestopt_solver_main>)
+	add_executable(nestopt-slice source/run_slice.cpp)
+	target_link_libraries(nestopt-slice PRIVATE nestopt::core)
+	add_executable(nestopt-plan source/run_plan.cpp)
+	target_link_libraries(nestopt-plan PRIVATE nestopt::core)
+	include(GNUInstallDirs)
+	install(TARGETS nestopt nestopt-slice nestopt-plan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 if(NESTOPT_BUILD_EXAMPLES)
 	add_executable(nestopt_transfer source/run_transfer.cpp)
 	target_link_libraries(nestopt_transfer PRIVATE nestopt::core)
@@ -61,8 +76,7 @@ if(NESTOPT_BUILD_EXAMPLES)
 	add_executable(nestopt_squeeze source/run_squeeze.cpp)
 	target_link_libraries(nestopt_squeeze PRIVATE nestopt::core)
 	set_target_properties(nestopt_squeeze PROPERTIES OUTPUT_NAME squeeze.out)
-	add_executable(nestopt_solver source/run_solver.cpp)
-	target_link_libraries(nestopt_solver PRIVATE nestopt::core)
+	add_executable(nestopt_solver $<TARGET_OBJECTS:nestopt_solver_main>)
 	set_target_properties(nestopt_solver PROPERTIES OUTPUT_NAME solver.out)
 	add_executable(nestopt_search_history tools/search_history.cpp)
 	target_compile_features(nestopt_search_history PRIVATE cxx_std_23)
@@ -89,6 +103,19 @@ endif()
 
 if(NESTOPT_BUILD_TESTS)
 	enable_testing()
+	if(TARGET nestopt)
+		add_test(NAME solver_cli COMMAND ${CMAKE_COMMAND}
+			-DPROGRAM=$<TARGET_FILE:nestopt>
+			-DNETWORK=${CMAKE_CURRENT_SOURCE_DIR}/examples/matrix_chain.txt
+			-DWORK=${CMAKE_CURRENT_BINARY_DIR}/solver_cli
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_solver_cli.cmake)
+		find_package(Python3 3.8 COMPONENTS Interpreter QUIET)
+		if(Python3_Interpreter_FOUND)
+			add_test(NAME workflow_cli COMMAND "${Python3_EXECUTABLE}"
+				"${CMAKE_CURRENT_SOURCE_DIR}/tests/test_workflow_cli.py"
+				$<TARGET_FILE:nestopt-slice> $<TARGET_FILE:nestopt-plan>)
+		endif()
+	endif()
 	if(UNIX
 		AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/sync_dependencies.sh"
 		AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_dependencies.cmake")
