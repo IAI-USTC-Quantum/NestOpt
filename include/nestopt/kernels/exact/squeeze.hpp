@@ -6,13 +6,8 @@
 
 namespace nestopt {
 
-inline void run_squeeze_dp(const std::vector<double>& weight, int size, bool connected,
-                                const Squeeze& objective, std::default_random_engine& rand,
-                                breadth_first_workspace& w) {
-	w.reset(size);
-	precompute_weight_rec(weight, size, w.comb_size, w.incident_sum, w.weight_rec);
-	if (connected)
-		build_neighbor_masks(weight, size, w.comb_size, w.neighbor);
+inline void run_squeeze_dp_core(int size, bool connected, const Squeeze& objective,
+                                std::default_random_engine& rand, breadth_first_workspace& w) {
 	for (int total = 1; total < w.comb_size; ++total) {
 		if ((total & 127) == 0) detail::check_exact_deadline(w.deadline);
 		const int first = total & -total;
@@ -41,6 +36,26 @@ inline void run_squeeze_dp(const std::vector<double>& weight, int size, bool con
 		}
 		w.calculated[total] = ties != 0;
 	}
+}
+
+inline void run_squeeze_dp(const std::vector<double>& weight, int size, bool connected,
+                           const Squeeze& objective, std::default_random_engine& rand,
+                           breadth_first_workspace& w) {
+	w.reset(size);
+	precompute_weight_rec(weight, size, w.comb_size, w.incident_sum, w.weight_rec);
+	if (connected)
+		build_neighbor_masks(weight, size, w.comb_size, w.neighbor);
+	run_squeeze_dp_core(size, connected, objective, rand, w);
+}
+
+inline void run_squeeze_dp(const WindowWeights& weights, bool connected,
+                           const Squeeze& objective, std::default_random_engine& rand,
+                           breadth_first_workspace& w) {
+	w.reset(weights.size);
+	precompute_hyperedge_tables(weights, w);
+	if (connected)
+		build_neighbor_masks(weights, w.comb_size, w.neighbor);
+	run_squeeze_dp_core(weights.size, connected, objective, rand, w);
 }
 
 } // namespace nestopt

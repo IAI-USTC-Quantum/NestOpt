@@ -2,7 +2,7 @@
 
 [English](plan_format.md) | [简体中文](plan_format.zh-CN.md)
 
-`nestopt-plan [--input-mode on_demand|resident] NETWORK INPUT.tree [OUTPUT.json]` 给出一棵缩并树的执行计划。**文件前半部分说明整个计划的输入、输出和代价，最后的 `steps` 是唯一的执行列表。** 从第一步读到最后一步即可，每条指令都写明自己的操作数和参数。切边时，对每组切边取值执行同一份 `steps`。
+`nestopt-plan [--input-mode on_demand|resident] [--batch-layout outermost|strided] NETWORK INPUT.tree [OUTPUT.json]` 给出一棵缩并树的执行计划。**文件前半部分说明整个计划的输入、输出和代价，最后的 `steps` 是唯一的执行列表。** 从第一步读到最后一步即可，每条指令都写明自己的操作数和参数。切边时，对每组切边取值执行同一份 `steps`。
 
 ## 一个完整例子
 
@@ -51,14 +51,15 @@
 
 | 字段 | 含义 |
 | --- | --- |
-| `schema`、`packing_policy` | 本版格式为 `fixed-tree-gemm-v3`。`free-copy-nodes` 表示需要搬数据的重排与使用它的乘法独立调度。 |
+| `schema`、`packing_policy` | 普通二元边网络为 `fixed-tree-gemm-v3`；含闭合超边或开放输出超边的网络为 `fixed-tree-gemm-v4`。`free-copy-nodes` 表示需要搬数据的重排与使用它的乘法独立调度。 |
 | `input_mode` | `on_demand`（默认）表示用到时才载入所需的输入切片；`resident` 表示全部原始输入始终常驻内存。文件中只有所选模式的一套步骤。 |
+| `batch_layout` | 仅在 `fixed-tree-gemm-v4` 中出现。`outermost`（默认）要求 batch 轴在最外层（`(B,F,K)` 或 `(B,K,F)`）才视作零拷贝视图；`strided` 额外允许跨 batch 交错视图（`(F,B,K)` 或 `(K,B,F)`），仅在 `m > 1` 且 `k > 1` 且 batch 轴位于最内层时拷贝。 |
 | `dimensions[e]` | 网络指标 e 的维数，即使网络文件采用对数表示，这里也是实际的整数维数。 |
 | `raw_legs[t]`、`raw_shapes[t]` | 原始行主序输入张量 t 的指标编号及对应的轴长度。例如 B 的指标是 `[1,2]`，形状是 `[3,4]`。计划不保存张量数值。 |
 | `leaf_axes[t]`、`output_axes` | 固定切边取值后，输入 t 剩余的指标顺序，以及**一个子任务**的输出指标顺序。 |
 | `slice_bonds`、`sectors` | 要固定的指标及其取值组合数。组合数等于这些指标维数的乘积；不切边时为 1。 |
 | `sum_slice_bonds`、`output_slice_bonds` | 对被切的内部指标的取值求和；被切的开放指标的不同取值对应不同的输出块，不相加。 |
-| `multiplications` | **所有子任务**的标量乘法总数：对各个 `contract` 的 m×k×n 求和，再乘以 `sectors`。 |
+| `multiplications` | **所有子任务**的标量乘法总数：对各个 `contract` 的 `m×k×n`（`v4` 中为 `b×m×k×n`）求和，再乘以 `sectors`。 |
 | `copied_elements_per_slice` | **一个子任务**中，所有 `copy: true` 的 `permute` 指令实际拷贝的元素总数。 |
 | `peak_elements` | 所选模式下**一个子任务**同时存活的最大元素数，包括显式重排拷贝，不包括后端额外工作区和合并子任务结果的缓冲区。乘以每元素字节数才是内存字节数。 |
 
@@ -70,7 +71,7 @@
 | --- | --- | --- |
 | `load` | `tensor` | 取这个输入张量，固定本子任务的切边取值，剩余指标按 `leaf_axes[tensor]` 排列。常驻模式直接从已有的原始输入取视图。 |
 | `permute` | `tensor`、`order`、`copy` | 按 `order` 重排张量。里面的数是**该张量当前的轴位置**，不是网络指标编号；例如 `[2,0,1]` 表示依次取原来的第 2、0、1 轴。`copy: false` 只改变视图；`copy: true` 按此顺序拷贝成行主序连续存储。结果沿用原张量编号。 |
-| `contract` | `left`、`right`、`out`、`m`、`k`、`n`、`out_shape` | 用**已经准备好**的左、右张量分别作为 m×k 和 k×n 的矩阵相乘，不再重排。乘积按行主序变形为 `out_shape`，记作新张量 `out`。空形状 `[]` 表示标量。 |
+| `contract` | `left`、`right`、`out`、（`v4` 含 `b`）、`m`、`k`、`n`、`out_shape` | 用**已经准备好**的左、右张量分别作为 `m×k` 和 `k×n` 矩阵（`v4` 中为 `b×m×k` 和 `b×k×n` 批量矩阵）相乘，不再重排。乘积按行主序变形为 `out_shape`，记作新张量 `out`。空形状 `[]` 表示标量。 |
 
 若有 N 个输入，输入编号为 0 到 N−1，乘法结果从 N 开始编号。`permute` 拷贝完成后，新副本替代该编号原来的工作张量；`contract` 完成后，两个操作数的工作内存都可以释放。常驻模式下原始输入仍然保留。最后只剩一个张量，就是结果；如果原本就只有一个输入，列表中也就只有一步 `load`。
 

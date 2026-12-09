@@ -48,8 +48,9 @@ void check_roundtrip(const ct::TensorNetwork& tn) {
 	io >> restored;
 	require(static_cast<bool>(io), "roundtrip read failed");
 	require(restored.type == tn.type && restored.bond_dimensions == tn.bond_dimensions &&
-	            restored.log_bond_dimensions == tn.log_bond_dimensions && restored.node_indices == tn.node_indices,
-	        "roundtrip must preserve type, dimensions and index order");
+	            restored.log_bond_dimensions == tn.log_bond_dimensions && restored.node_indices == tn.node_indices &&
+	            restored.output_indices == tn.output_indices,
+	        "roundtrip must preserve type, dimensions, index order and outputs");
 }
 
 void test_io() {
@@ -69,8 +70,11 @@ void test_io() {
 	require(dimensions == tn.bond_dimensions && indices == tn.node_indices, "ref_io compatibility");
 	for (const auto* text : {"", "linear scale 0 0", "log scale 0 0", "log dimension 0 0", "linear scale -1", "log scale 1 -0.1 1 1 0",
 	                         "linear scale 1 0 1 1 0", "linear scale 1 2 0", "linear scale 1 2 1 1 1",
-	                         "linear scale 1 2 3 1 0 1 0 1 0", "linear scale 2 2 3 1 2 0 0",
-	                         "linear scale 1 2 1 -1", "linear scale 2 2", "linear scale 1 2 1 1"}) {
+	                         "linear scale 2 2 3 1 2 0 0",
+	                         "linear scale 1 2 1 -1", "linear scale 2 2", "linear scale 1 2 1 1",
+	                         "linear scale 1 2 2 1 0 1 0 bad 1 0",
+	                         "linear scale 1 2 2 1 0 1 0 outputs 2 0 0",
+	                         "linear scale 1 2 2 1 0 1 0 outputs 1 1"}) {
 		const auto original = sample();
 		auto parsed = original;
 		std::istringstream input(text);

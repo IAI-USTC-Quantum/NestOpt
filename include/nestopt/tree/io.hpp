@@ -130,10 +130,15 @@ void Tree<LatType>::write(std::ostream& output) const
 	const auto precision = output.precision();
 	output << std::dec << std::noboolalpha << std::defaultfloat
 	       << std::setprecision(std::numeric_limits<double>::max_digits10);
-	output << "contraction_tree_snapshot 2 " << (cost_domain::is_linear ? "LINEAR" : "LOG") << '\n';
+	const int version = saved.flat_edges.has_hyperedges ? 3 : 2;
+	output << "contraction_tree_snapshot " << version << ' ' << (cost_domain::is_linear ? "LINEAR" : "LOG") << '\n';
 	output << saved.flat_edges.edge_weight.size() << '\n';
-	for (std::size_t i = 0; i < saved.flat_edges.edge_weight.size(); ++i)
-		output << saved.flat_edges.edge_weight[i] << ' ' << saved.flat_edges.edge_tag[i] << '\n';
+	for (std::size_t i = 0; i < saved.flat_edges.edge_weight.size(); ++i) {
+		output << saved.flat_edges.edge_weight[i] << ' ' << saved.flat_edges.edge_tag[i];
+		if (version == 3)
+			output << ' ' << saved.flat_edges.edge_degree[i];
+		output << '\n';
+	}
 	std::vector<const TreeNode*> nodes;
 	std::unordered_map<const TreeNode*, int> ids;
 	if (saved.tree)
@@ -149,8 +154,11 @@ void Tree<LatType>::write(std::ostream& output) const
 		       << v.tensor_id << ' ' << v.exact_free << ' ' << v.this_weight << ' '
 		       << v.this_cost << ' ' << v.hist_max_weight << ' ' << v.contraction_cost << ' '
 		       << v.children_num << ' ' << v.leaf_num << ' ' << v.flat_inds.size();
-		for (const int edge : v.flat_inds)
-			output << ' ' << edge;
+		for (std::size_t j = 0; j < v.flat_inds.size(); ++j) {
+			output << ' ' << v.flat_inds[j];
+			if (version == 3)
+				output << ' ' << v.flat_counts[j];
+		}
 		output << '\n';
 	}
 	output << saved.leaves.size();
@@ -161,7 +169,10 @@ void Tree<LatType>::write(std::ostream& output) const
 		output << key << ' ' << ids.at(node.val) << '\n';
 	output << saved.working_lat.edges.size() << '\n';
 	for (const auto& edge : saved.working_lat.edges) {
-		output << saved.working_edge_ids_.at(&edge) << ' ' << edge.tag << ' ' << edge.size();
+		output << saved.working_edge_ids_.at(&edge) << ' ' << edge.tag;
+		if (version == 3)
+			output << ' ' << (edge.open ? 1 : 0);
+		output << ' ' << edge.size();
 		for (const auto ind : edge)
 			output << ' ' << ind->second.node_itr->first << ' ' << ind->first << ' ' << ind->second.val;
 		output << '\n';
@@ -181,7 +192,7 @@ std::unique_ptr<Tree<LatType>> Tree<LatType>::read(std::istream& input)
 	if (read_value<std::string>(input) != "contraction_tree_snapshot")
 		throw std::runtime_error("unsupported tree file format");
 	const int version = read_value<int>(input);
-	if (version != 1 && version != 2)
+	if (version != 1 && version != 2 && version != 3)
 		throw std::runtime_error("unsupported tree file format");
 	if (read_value<std::string>(input) != (cost_domain::is_linear ? "LINEAR" : "LOG"))
 		throw std::runtime_error("tree file cost domain differs from this build");
@@ -190,6 +201,12 @@ std::unique_ptr<Tree<LatType>> Tree<LatType>::read(std::istream& input)
 	for (int i = 0; i < edges; ++i) {
 		saved->flat_edges.edge_weight.push_back(read_value<double>(input));
 		saved->flat_edges.edge_tag.push_back(read_value<int>(input));
+		const int degree = version == 3 ? read_count(input) : 2;
+		if (degree < 2)
+			throw std::runtime_error("invalid edge degree in tree file");
+		saved->flat_edges.edge_degree.push_back(degree);
+		if (degree > 2)
+			saved->flat_edges.has_hyperedges = true;
 	}
 	// Postorder ids permit only backward child links. Own each node until validation succeeds.
 	std::vector<std::unique_ptr<TreeNode>> nodes;
@@ -212,8 +229,13 @@ std::unique_ptr<Tree<LatType>> Tree<LatType>::read(std::istream& input)
 		const int indices = read_count(input);
 		if (indices > edges)
 			throw std::runtime_error("too many indices in snapshot node");
-		for (int j = 0; j < indices; ++j)
+		for (int j = 0; j < indices; ++j) {
 			v.flat_inds.push_back(read_value<int>(input));
+			if (version == 3)
+				v.flat_counts.push_back(read_value<int>(input));
+		}
+		if (version == 3 && !saved->flat_edges.has_hyperedges)
+			v.flat_counts.clear();
 		validate_boundary(*node, saved->flat_edges);
 		if (left != -1 || right != -1) {
 			if (left < 0 || right < 0 || left >= i || right >= i || left == right ||
@@ -233,7 +255,7 @@ std::unique_ptr<Tree<LatType>> Tree<LatType>::read(std::istream& input)
 	for (int i = 0; i < leaves; ++i) {
 		const int id = read_count(input);
 		if (id >= count || !declared_leaves.insert(nodes[id].get()).second ||
-		    (version == 2 && !nodes[id]->is_leaf()))
+		    (version >= 2 && !nodes[id]->is_leaf()))
 			throw std::runtime_error("invalid global leaves in tree file");
 		saved->leaves.push_back(nodes[id].get());
 	}
@@ -286,24 +308,33 @@ std::unique_ptr<Tree<LatType>> Tree<LatType>::read(std::istream& input)
 	for (int i = 0; i < working_edges; ++i) {
 		const int id = read_count(input);
 		const int tag = read_value<int>(input);
+		const bool open = version == 3 ? (read_count(input) != 0) : false;
 		const int ends = read_count(input);
-		if (id >= edges || !seen_edges.insert(id).second || (ends != 1 && ends != 2))
+		if (id >= edges || !seen_edges.insert(id).second || ends < 1 || (version != 3 && ends > 2))
 			throw std::runtime_error("invalid working edge in tree file");
-		std::array<int, 2> keys{}, indices{};
-		std::array<double, 2> weights{};
+		std::vector<int> keys(ends), indices(ends);
+		std::vector<double> weights(ends);
+		std::unordered_set<int> used_nodes;
 		for (int j = 0; j < ends; ++j) {
 			keys[j] = read_value<int>(input);
 			indices[j] = read_value<int>(input);
 			weights[j] = read_value<double>(input);
-			if (!working.contains(keys[j]) || working.at(keys[j]).inds.contains(indices[j]))
+			if (!working.contains(keys[j]) || working.at(keys[j]).inds.contains(indices[j]) ||
+			    !used_nodes.insert(keys[j]).second || (j > 0 && weights[j] != weights[0]))
 				throw std::runtime_error("invalid working edge endpoint in tree file");
 		}
 		if (ends == 1) {
 			working.add_ind(keys[0], indices[0], weights[0]);
-		} else {
-			if (keys[0] == keys[1] || weights[0] != weights[1])
-				throw std::runtime_error("invalid two-ended edge in tree file");
+			working.edges.back().open = open;
+			working.edges.back().front()->second.is_open = open;
+		} else if (ends == 2 && !open) {
 			working.add_edge(keys[0], keys[1], indices[0], indices[1], weights[0]);
+		} else {
+			std::vector<std::pair<int, int>> endpoints;
+			endpoints.reserve(ends);
+			for (int j = 0; j < ends; ++j)
+				endpoints.emplace_back(keys[j], indices[j]);
+			working.add_hyperedge(endpoints, weights[0], open);
 		}
 		working.edges.back().tag = tag;
 		saved->working_edge_ids_.emplace(&working.edges.back(), id);

@@ -204,6 +204,21 @@ namespace net {
 			add_edge_node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>(edges,it1,it2,ind1,ind2,edgeval);
 		}
 
+		void add_hyperedge(const std::vector<std::pair<NodeKey, EdgeKey>> & endpoints, const EdgeVal & edgeval = EdgeVal(), bool open = false){
+			std::vector<std::pair<IterNode, EdgeKey>> resolved;
+			resolved.reserve(endpoints.size());
+			for (const auto & [nodekey, indkey] : endpoints) {
+				auto node_itr = this->find(nodekey);
+				UTIL_ASSERT("net", NET_CHECK_LEVEL >= 1 , node_itr != this->end(), "node " + NODE_STRING(nodekey) + " is not found!")
+				resolved.emplace_back(node_itr, indkey);
+			}
+			add_hyperedge_node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>(edges, resolved, edgeval, open);
+		}
+
+		void add_hyperedge(const std::vector<std::pair<IterNode, EdgeKey>> & endpoints, const EdgeVal & edgeval = EdgeVal(), bool open = false){
+			add_hyperedge_node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>(edges, endpoints, edgeval, open);
+		}
+
 		/**
 		 * \brief 连接两条半边
 		 */
@@ -534,6 +549,7 @@ namespace net {
 				auto [it,succ]  = this->insert(s);
 				for(auto ind_itr = it->second.inds.begin(); ind_itr != it->second.inds.end(); ++ ind_itr){
 					ind_itr->second.edge_itr = edge_visiter[*(ind_itr->second.edge_order)];
+					ind_itr->second.edge_itr->open = ind_itr->second.edge_itr->open || ind_itr->second.is_open;
 					ind_itr->second.edge_itr->push_back(ind_itr);
 					ind_itr->second.edge_order = ind_itr->second.edge_itr->order;
 					ind_itr->second.node_itr = it;
@@ -983,6 +999,7 @@ namespace net {
 				for(auto ind_itr = it->second.inds.begin(); ind_itr != it->second.inds.end(); ++ ind_itr){
 					if(*(ind_itr->second.edge_order) >= 0){
 						ind_itr->second.edge_itr = edge_visiter[*(ind_itr->second.edge_order)];
+						ind_itr->second.edge_itr->open = ind_itr->second.edge_itr->open || ind_itr->second.is_open;
 						ind_itr->second.edge_itr->push_back(ind_itr);
 						ind_itr->second.edge_order = ind_itr->second.edge_itr->order;
 					}

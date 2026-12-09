@@ -691,23 +691,53 @@ template <typename LatType = TensorNetwork> class Agent {
 
 	static net::Network<TreeNode*, double, int, std::pair<int, int>> make_working_lat(const Window& window) {
 		net::Network<TreeNode*, double, int, std::pair<int, int>> lat;
-		std::unordered_map<int, int> first_leaf;
 		for (std::size_t i = 0; i < window.leaves->size(); ++i)
 			lat.add(static_cast<int>(i), (*window.leaves)[i]);
+		if (!window.flat_edges.has_hyperedges) {
+			std::unordered_map<int, int> first_leaf;
+			for (std::size_t i = 0; i < window.leaves->size(); ++i) {
+				for (const int edge : (*window.leaves)[i]->val.flat_inds) {
+					auto [pos, inserted] = first_leaf.emplace(edge, static_cast<int>(i));
+					if (inserted)
+						continue;
+					if (pos->second < 0)
+						throw std::invalid_argument("a window edge has more than two endpoints");
+					lat.add_edge(pos->second, static_cast<int>(i), {edge, 0}, {edge, 0},
+					             window.flat_edges.edge_weight[edge]);
+					pos->second = -1;
+				}
+			}
+			for (const auto& [edge, leaf] : first_leaf)
+				if (leaf >= 0)
+					lat.add_ind(leaf, {edge, 0}, window.flat_edges.edge_weight[edge]);
+			return lat;
+		}
+		struct EdgeGroup {
+			std::vector<std::pair<int, std::pair<int, int>>> endpoints;
+			int total_count = 0;
+		};
+		std::unordered_map<int, EdgeGroup> groups;
 		for (std::size_t i = 0; i < window.leaves->size(); ++i) {
-			for (const int edge : (*window.leaves)[i]->val.flat_inds) {
-				auto [pos, inserted] = first_leaf.emplace(edge, static_cast<int>(i));
-				if (inserted)
-					continue;
-				if (pos->second < 0)
-					throw std::invalid_argument("a window edge has more than two endpoints");
-				lat.add_edge(pos->second, static_cast<int>(i), {edge, 0}, {edge, 0}, window.flat_edges.edge_weight[edge]);
-				pos->second = -1;
+			const auto& val = (*window.leaves)[i]->val;
+			for (std::size_t j = 0; j < val.flat_inds.size(); ++j) {
+				const int edge = val.flat_inds[j];
+				auto& group = groups[edge];
+				group.endpoints.emplace_back(static_cast<int>(i), std::pair<int, int>{edge, 0});
+				group.total_count += val.flat_counts[j];
 			}
 		}
-		for (const auto& [edge, leaf] : first_leaf)
-			if (leaf >= 0)
-				lat.add_ind(leaf, {edge, 0}, window.flat_edges.edge_weight[edge]);
+		for (const auto& [edge, group] : groups) {
+			const double weight = window.flat_edges.edge_weight[edge];
+			const bool open = group.total_count < window.flat_edges.edge_degree[edge];
+			if (group.endpoints.size() == 1) {
+				lat.add_ind(group.endpoints[0].first, group.endpoints[0].second, weight);
+			} else if (group.endpoints.size() == 2 && !open) {
+				lat.add_edge(group.endpoints[0].first, group.endpoints[1].first,
+				             group.endpoints[0].second, group.endpoints[1].second, weight);
+			} else {
+				lat.add_hyperedge(group.endpoints, weight, open);
+			}
+		}
 		return lat;
 	}
 

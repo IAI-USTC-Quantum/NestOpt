@@ -48,6 +48,8 @@ namespace net {
 		mutable int tag = 0;	// used in giant node contracting as state of ind
 																// mutable so altering tag is const!
 
+		bool open = false;	// true for an external output hyperedge that never closes on contraction
+
 		std::shared_ptr<int> order = std::make_shared<int>(0);	// used for serialization of edges,
 																// such as in I/O, copy, fmap ...
 																// shared_ptr so that all Inds on this edge see the same order value
@@ -129,16 +131,13 @@ namespace net {
 					continue;
 				}
 				num_inds_edges += eg_itr->size();
-				if (eg_itr->size() == 2){
-					auto & first = (*eg_itr)[0];
-					auto & second = (*eg_itr)[1];
-					if(first->second.node_itr == second->second.node_itr) {
-						diagnosis << "Network is not consistent: node " + NODE_STRING(first->second.node_itr->first) + " has two indices from one edge!\n";
-						ok = false;
+				for (std::size_t i = 0; i < eg_itr->size(); ++i) {
+					for (std::size_t j = i + 1; j < eg_itr->size(); ++j) {
+						if ((*eg_itr)[i]->second.node_itr == (*eg_itr)[j]->second.node_itr) {
+							diagnosis << "Network is not consistent: node " + NODE_STRING((*eg_itr)[i]->second.node_itr->first) + " has two indices from one edge!\n";
+							ok = false;
+						}
 					}
-				}else if (eg_itr->size() != 1) {
-					diagnosis << "Network is not consistent: only edges of size 1 or 2 are supported currently!\n";
-					ok = false;
 				}
 				for(auto & ind_itr : *eg_itr){
 					if(ind_itr->second.edge_itr != eg_itr) { // ensure f is injective
@@ -181,10 +180,11 @@ namespace net {
 											// We need this since the type of edge_itr may be changed during fmap
 											// So it's invalid temporarily during fmap.
 											// However edge_order is still valid and can be used to re-build the edge
+		bool is_open = false;
 
-		Ind(const EdgeVal & v, typename Edges<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>::iterator eg, std::shared_ptr<int> ord, typename std::map<NodeKey,Node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>>::iterator nd):val(v),edge_itr(eg),edge_order(ord),node_itr(nd){};
-		Ind(const EdgeVal & v, std::shared_ptr<int> ord, typename std::map<NodeKey,Node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>>::iterator nd):val(v),edge_order(ord),node_itr(nd){};
-		Ind(const EdgeVal & v, std::shared_ptr<int> ord):val(v),edge_order(ord){};
+		Ind(const EdgeVal & v, typename Edges<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>::iterator eg, std::shared_ptr<int> ord, typename std::map<NodeKey,Node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>>::iterator nd, bool open = false):val(v),edge_itr(eg),node_itr(nd),edge_order(ord),is_open(open){};
+		Ind(const EdgeVal & v, std::shared_ptr<int> ord, typename std::map<NodeKey,Node<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>>::iterator nd, bool open = false):val(v),node_itr(nd),edge_order(ord),is_open(open){};
+		Ind(const EdgeVal & v, std::shared_ptr<int> ord, bool open = false):val(v),edge_order(ord),is_open(open){};
 
 		EdgeType & edge(){
 			return *edge_itr;
@@ -194,6 +194,9 @@ namespace net {
 		}
 		int edge_size() const{
 			return edge_itr->size();
+		}
+		bool is_open_edge() const{
+			return edge_itr->open;
 		}
 		bool is_dangling() const{
 			return edge_itr->size() == 1;
@@ -363,9 +366,10 @@ namespace net {
 		void break_edge(EdgesType & edges, Condition && cond) {
 			for (auto ind_itr = inds.begin(); ind_itr != inds.end();++ind_itr) {
 				if (cond(ind_itr))
-					if(ind_itr->second.edge_size()==2){
+					if(ind_itr->second.edge_size()>=2){
 						ind_itr->second.edge_itr->erase_ind(ind_itr);
 						ind_itr->second.edge_itr = edges.new_edge({ind_itr});
+						ind_itr->second.edge_itr->open = ind_itr->second.is_open;
 						ind_itr->second.edge_order = ind_itr->second.edge_itr->order;
 					}
 			}
@@ -506,15 +510,34 @@ namespace net {
 				contract_type && contract_fun) {
 			std::unordered_set<std::pair<EdgeKey, EdgeKey>, general_hash::hash<std::pair<EdgeKey, EdgeKey>>> ind_pairs;
 
-			// set ind_pairs and erase iterator in node1
+			// set ind_pairs and update/erase shared edges (including hyperedges and open edges)
 			for (auto ind_itr = inds.begin(); ind_itr != inds.end();) {
-
-				if (ind_itr->second.edge_size()==2 && ind_itr->second.nb_node() == nb_it) {
-					ind_pairs.insert({ind_itr->first, ind_itr->second.nb_ind()->first});
+				auto edge_itr = ind_itr->second.edge_itr;
+				bool shared_with_nb = false;
+				IndItrType nb_ind_itr;
+				if (edge_itr->size() == 2) {
+					nb_ind_itr = ind_itr->second.nb_ind();
+					shared_with_nb = (nb_ind_itr->second.node_itr == nb_it);
+				} else if (edge_itr->size() > 2) {
+					for (auto & ep : *edge_itr) {
+						if (ep->second.node_itr == nb_it) {
+							nb_ind_itr = ep;
+							shared_with_nb = true;
+							break;
+						}
+					}
+				}
+				if (shared_with_nb) {
+					ind_pairs.insert({ind_itr->first, nb_ind_itr->first});
 					val = absorb_fun(val, ind_itr->second.val, ind_itr->first);
-					nb_it->second.inds.erase(ind_itr->second.nb_ind());
-					edges.erase(ind_itr->second.edge_itr);
-					ind_itr = inds.erase(ind_itr);
+					edge_itr->erase_ind(nb_ind_itr);
+					nb_it->second.inds.erase(nb_ind_itr);
+					if (edge_itr->size() == 1 && !edge_itr->open) {
+						edges.erase(edge_itr);
+						ind_itr = inds.erase(ind_itr);
+					} else {
+						++ind_itr;
+					}
 				} else {
 					++ind_itr;
 				}
@@ -523,9 +546,16 @@ namespace net {
 			val = contract_fun(val, nb_it->second.val, ind_pairs);
 			//TIMER::benchmark.stop("absorb_kernel");
 			for (auto nb_ind_itr = nb_it->second.inds.begin(); nb_ind_itr != nb_it->second.inds.end();) {
-				auto nh = nb_it->second.inds.extract(nb_ind_itr++);
+				auto old_itr = nb_ind_itr++;
+				auto nh = nb_it->second.inds.extract(old_itr);
 				auto insert_ret = inds.insert(std::move(nh));
 				insert_ret.position->second.node_itr = this_it;
+				for (auto & ep : *insert_ret.position->second.edge_itr) {
+					if (ep == old_itr) {
+						ep = insert_ret.position;
+						break;
+					}
+				}
 			}
 		}
 
@@ -595,7 +625,7 @@ namespace net {
 			NodeType2 result(this_key,f1(*this));
 			// std::cout<<"key = "<<this_key<<'\n';
 			for (auto & b : inds)
-				auto [it,succ] = result.inds.insert({b.first, typename NodeType2::IndType(f2(*this, b.first),b.second.edge_order)});
+				auto [it,succ] = result.inds.insert({b.first, typename NodeType2::IndType(f2(*this, b.first),b.second.edge_order,b.second.is_open)});
 			return result;
 		}
 
@@ -612,7 +642,7 @@ namespace net {
 				F2 && f2) const {
 			NodeType2 result(this_key, f1(val));
 			for (auto & b : inds)
-				auto [it,succ] = result.inds.insert({b.first, typename NodeType2::IndType(f2(b.second.val),b.second.edge_order)});
+				auto [it,succ] = result.inds.insert({b.first, typename NodeType2::IndType(f2(b.second.val),b.second.edge_order,b.second.is_open)});
 				
 			return result;
 		}
@@ -634,7 +664,7 @@ namespace net {
 				F4 && f4) const {
 			NodeType2 result(new_key,f1(val));
 			for (auto & b : inds)
-				auto [it,succ] = result.inds.insert({f4(b.first), typename NodeType2::IndType(f2(b.second.val),b.second.edge_order)});
+				auto [it,succ] = result.inds.insert({f4(b.first), typename NodeType2::IndType(f2(b.second.val),b.second.edge_order,b.second.is_open)});
 			return result;
 		}
 		/**
@@ -769,6 +799,20 @@ namespace net {
 		UTIL_ASSERT("net", NET_CHECK_LEVEL >= 1 , succ2,"ind " + EDGE_STRING(ind2) + " already exist!")
 		edge_itr->push_back(ind_iter1);
 		edge_itr->push_back(ind_iter2);
+	}
+
+	template <typename NodeVal, typename EdgeVal, typename NodeKey, typename EdgeKey, typename Trait, typename EdgesType, typename NodeItr>
+	void add_hyperedge_node(EdgesType & edges, const std::vector<std::pair<NodeItr, EdgeKey>> & endpoints, const EdgeVal & edgev, bool open = false) {
+		UTIL_ASSERT("net", NET_CHECK_LEVEL >= 1, !endpoints.empty(), "hyperedge must have at least one endpoint!")
+		auto edge_itr = edges.new_edge();
+		edge_itr->open = open;
+		edge_itr->reserve(endpoints.size());
+		for (const auto & [it, ind_key] : endpoints) {
+			auto [ind_iter, succ] = it->second.inds.insert(
+				{ind_key, Ind<NodeVal, EdgeVal, NodeKey, EdgeKey, Trait>(edgev, edge_itr, edge_itr->order, it, open)});
+			UTIL_ASSERT("net", NET_CHECK_LEVEL >= 1, succ, "ind " + EDGE_STRING(ind_key) + " already exist!")
+			edge_itr->push_back(ind_iter);
+		}
 	}
 
 

@@ -108,7 +108,10 @@ inline void apply_slice(const std::vector<TreeNode*>& nodes, FlatEdges& edges, i
 		auto& inds = node->val.flat_inds;
 		const auto pos = std::lower_bound(inds.begin(), inds.end(), edge);
 		if (pos != inds.end() && *pos == edge) {
+			const auto idx = static_cast<std::size_t>(pos - inds.begin());
 			inds.erase(pos);
+			if (!node->val.flat_counts.empty())
+				node->val.flat_counts.erase(node->val.flat_counts.begin() + idx);
 			cost_domain::remove_weight(node->val.this_weight, weight);
 		}
 	}

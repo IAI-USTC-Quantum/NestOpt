@@ -55,6 +55,55 @@ inline void fake_contract(const std::vector<int>& left, const std::vector<int>& 
 	result.resize(static_cast<std::size_t>(out - result.data()));
 }
 
+// Merge open indices (and incidence counts for hyperedges); result must not alias either input.
+inline void fake_contract(const NodeValue& left, const NodeValue& right, NodeValue& result,
+                          const FlatEdges& flat_edges) {
+	if (!flat_edges.has_hyperedges) {
+		fake_contract(left.flat_inds, right.flat_inds, result.flat_inds);
+		result.flat_counts.clear();
+		return;
+	}
+	const std::size_t max_size = left.flat_inds.size() + right.flat_inds.size();
+	result.flat_inds.resize(max_size);
+	result.flat_counts.resize(max_size);
+	int* out_ind = result.flat_inds.data();
+	int* out_cnt = result.flat_counts.data();
+	const int* const li = left.flat_inds.data();
+	const int* const lc = left.flat_counts.data();
+	const int* const ri = right.flat_inds.data();
+	const int* const rc = right.flat_counts.data();
+	const int* const deg = flat_edges.edge_degree.data();
+	const std::size_t ln = left.flat_inds.size(), rn = right.flat_inds.size();
+	std::size_t a = 0, b = 0;
+	while (a < ln && b < rn) {
+		const int le = li[a], re = ri[b];
+		if (le < re) {
+			*out_ind++ = le;
+			*out_cnt++ = lc[a++];
+		} else if (re < le) {
+			*out_ind++ = re;
+			*out_cnt++ = rc[b++];
+		} else {
+			const int cnt = lc[a++] + rc[b++];
+			if (cnt < deg[le]) {
+				*out_ind++ = le;
+				*out_cnt++ = cnt;
+			}
+		}
+	}
+	while (a < ln) {
+		*out_ind++ = li[a];
+		*out_cnt++ = lc[a++];
+	}
+	while (b < rn) {
+		*out_ind++ = ri[b];
+		*out_cnt++ = rc[b++];
+	}
+	const auto written = static_cast<std::size_t>(out_ind - result.flat_inds.data());
+	result.flat_inds.resize(written);
+	result.flat_counts.resize(written);
+}
+
 // Refresh cumulative values only; local values, indices and counts stay unchanged.
 inline void fix_node_cost(NodeValue& value, const NodeValue& left, const NodeValue& right) {
 	value.contraction_cost = cost_domain::combine_cost(left.contraction_cost, right.contraction_cost,
@@ -78,27 +127,56 @@ inline void contract_value(NodeValue& value, const NodeValue& left, const NodeVa
 	value.this_cost = cost_domain::weight_identity();
 	value.flat_inds.clear();
 	value.flat_inds.reserve(left.flat_inds.size() + right.flat_inds.size());
-	auto a = left.flat_inds.begin();
-	auto b = right.flat_inds.begin();
-	const auto a_end = left.flat_inds.end();
-	const auto b_end = right.flat_inds.end();
-	while (a != a_end || b != b_end) {
-		int edge;
-		bool shared = false;
-		if (b == b_end || (a != a_end && *a < *b)) {
-			edge = *a++;
-		} else if (a == a_end || *b < *a) {
-			edge = *b++;
-		} else {
-			edge = *a++;
-			++b;
-			shared = true;
+	if (!flat_edges.has_hyperedges) {
+		value.flat_counts.clear();
+		auto a = left.flat_inds.begin();
+		auto b = right.flat_inds.begin();
+		const auto a_end = left.flat_inds.end();
+		const auto b_end = right.flat_inds.end();
+		while (a != a_end || b != b_end) {
+			int edge;
+			bool shared = false;
+			if (b == b_end || (a != a_end && *a < *b)) {
+				edge = *a++;
+			} else if (a == a_end || *b < *a) {
+				edge = *b++;
+			} else {
+				edge = *a++;
+				++b;
+				shared = true;
+			}
+			const double weight = flat_edges.edge_weight[edge];
+			cost_domain::accumulate_cost_edge(value.this_cost, weight);
+			if (!shared) {
+				value.flat_inds.push_back(edge);
+				cost_domain::accumulate_weight(value.this_weight, weight);
+			}
 		}
-		const double weight = flat_edges.edge_weight[edge];
-		cost_domain::accumulate_cost_edge(value.this_cost, weight);
-		if (!shared) {
-			value.flat_inds.push_back(edge);
-			cost_domain::accumulate_weight(value.this_weight, weight);
+	} else {
+		value.flat_counts.clear();
+		value.flat_counts.reserve(left.flat_inds.size() + right.flat_inds.size());
+		const std::size_t ln = left.flat_inds.size(), rn = right.flat_inds.size();
+		std::size_t a = 0, b = 0;
+		while (a < ln || b < rn) {
+			int edge;
+			int count;
+			if (b == rn || (a < ln && left.flat_inds[a] < right.flat_inds[b])) {
+				edge = left.flat_inds[a];
+				count = left.flat_counts[a++];
+			} else if (a == ln || right.flat_inds[b] < left.flat_inds[a]) {
+				edge = right.flat_inds[b];
+				count = right.flat_counts[b++];
+			} else {
+				edge = left.flat_inds[a];
+				count = left.flat_counts[a++] + right.flat_counts[b++];
+			}
+			const double weight = flat_edges.edge_weight[edge];
+			cost_domain::accumulate_cost_edge(value.this_cost, weight);
+			if (count < flat_edges.edge_degree[edge]) {
+				value.flat_inds.push_back(edge);
+				value.flat_counts.push_back(count);
+				cost_domain::accumulate_weight(value.this_weight, weight);
+			}
 		}
 	}
 	fix_node_cost(value, left, right);

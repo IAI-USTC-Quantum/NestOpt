@@ -34,6 +34,7 @@ The file contains the following data, in order:
 1. Scale: `linear scale` or `log scale`.
 2. The number of bonds, followed by the dimension of each bond.
 3. The number of tensors, followed by each tensor's indices: an index count followed by that many bond IDs.
+4. Optional open output indices (for keeping bonds with degree $\ge 2$ open as output hyperedges): `outputs <count> <bond_id_0> ... <bond_id_{count-1}>`. Degree-1 dangling legs are always open automatically.
 
 Bond and tensor IDs are assigned by their respective order in the file, starting at 0. Use one line per bond dimension and one line per tensor's indices for readability. The reader uses whitespace as the separator and does not require particular line breaks. Inline comments are not supported in network files.
 
@@ -69,8 +70,8 @@ Bond 0 therefore connects tensors 0 and 1, bond 1 connects tensors 1 and 2, and 
 ## Input Constraints
 
 - A network must contain at least one tensor. Scalar tensors with no indices are allowed.
-- Each bond must appear on one or two distinct tensors. One occurrence denotes a dangling index; two occurrences denote a connection between those tensors.
-- Hyperedges connecting three or more tensors are not supported. A tensor cannot contain the same bond more than once.
+- Each bond must appear on at least one tensor. One occurrence denotes a dangling output index; two or more occurrences denote a standard bond or hyperedge (closed by default, or kept open in the final output if listed under `outputs`).
+- A tensor cannot contain the same bond more than once, and `outputs` cannot contain duplicate bond IDs.
 - Every bond ID must be within the declared bond count. A declared bond must be used by at least one tensor.
 - Tensor size is not stored separately; it is the product of the dimensions of all its indices.
 

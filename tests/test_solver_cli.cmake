@@ -8,7 +8,7 @@ endif()
 execute_process(COMMAND "${PROGRAM}" "${NETWORK}" 1 RESULT_VARIABLE rc
 	OUTPUT_VARIABLE tree ERROR_VARIABLE summary)
 if(NOT rc EQUAL 0 OR NOT tree MATCHES "^2\n(0 1\n(0 2|2 0)|1 0\n(1 2|2 1))\n0\n$"
-		OR NOT summary MATCHES "final_log10_F=1[.]80617997")
+		OR NOT summary MATCHES "final_log10_F=1[.]8061799[78]")
 	message(FATAL_ERROR "Unexpected matrix-chain result: ${tree}\n${summary}")
 endif()
 

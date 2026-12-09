@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
 namespace nestopt {
@@ -17,10 +18,15 @@ void get_component(typename NetType::NodeType& n, const typename NetType::NodeKe
                    typename NetType::NodeKeySetType& component) {
 	treated.insert(n.key);
 	component.insert(n.key);
-	for (auto& eg : n.inds)
-		if (eg.second.edge_size() == 2 && cost_domain::has_connection(eg.second.val) && part.contains(eg.second.nb_key()) &&
-		    !treated.contains(eg.second.nb_key()))
-			get_component<NetType>(eg.second.nb_node()->second, part, treated, component);
+	for (auto& eg : n.inds) {
+		if (eg.second.edge_size() < 2 || !cost_domain::has_connection(eg.second.val))
+			continue;
+		for (auto& ep : eg.second.edge()) {
+			const auto& nb_key = ep->second.node_itr->first;
+			if (part.contains(nb_key) && !treated.contains(nb_key))
+				get_component<NetType>(ep->second.node_itr->second, part, treated, component);
+		}
+	}
 }
 
 // Split old_parts into connected components under the current network edges.
@@ -47,26 +53,47 @@ template <typename NetType> std::vector<typename NetType::NodeKeySetType> discon
 	return disconnect(lat, old_parts);
 }
 
-// Sum edge weights from one node to nodes inside part.
+// Sum edge weights from one node to nodes inside part (counting each hyperedge once).
 template <typename NetType>
 double edge_weight_to_part(NetType& lat, const typename NetType::NodeKeyType& node,
                            const typename NetType::NodeKeySetType& part) {
 	double result = cost_domain::weight_identity();
-	for (const auto& ind : lat[node].inds)
-		if (ind.second.edge_size() == 2 && part.contains(ind.second.nb_key()))
-			cost_domain::accumulate_weight(result, ind.second.val);
+	for (const auto& ind : lat[node].inds) {
+		if (ind.second.edge_size() < 2)
+			continue;
+		for (const auto& ep : ind.second.edge()) {
+			const auto& nb_key = ep->second.node_itr->first;
+			if (nb_key != node && part.contains(nb_key)) {
+				cost_domain::accumulate_weight(result, ind.second.val);
+				break;
+			}
+		}
+	}
 	return result;
 }
 
-// Sum all binary edge weights crossing from left to right.
+// Sum all edge/hyperedge weights crossing from left to right (counting each hyperedge once).
 template <typename NetType>
 double edge_weight_between(NetType& lat, const typename NetType::NodeKeySetType& left,
                            const typename NetType::NodeKeySetType& right) {
 	double result = cost_domain::weight_identity();
-	for (const auto& p : left)
-		for (const auto& ind : lat[p].inds)
-			if (ind.second.edge_size() == 2 && right.contains(ind.second.nb_key()))
-				cost_domain::accumulate_weight(result, ind.second.val);
+	std::unordered_set<const void*> counted;
+	for (const auto& p : left) {
+		for (const auto& ind : lat[p].inds) {
+			if (ind.second.edge_size() < 2)
+				continue;
+			const void* edge_ptr = &(*ind.second.edge_itr);
+			if (counted.contains(edge_ptr))
+				continue;
+			for (const auto& ep : ind.second.edge()) {
+				if (right.contains(ep->second.node_itr->first)) {
+					counted.insert(edge_ptr);
+					cost_domain::accumulate_weight(result, ind.second.val);
+					break;
+				}
+			}
+		}
+	}
 	return result;
 }
 

@@ -47,7 +47,7 @@ ctest --preset profile
 
 加 `-refine` 时，**先做完整个顺切序列**，然后才调整。每一轮，各档先独立优化：固定切边数，依次撤销一条切边，按总缩并代价给替代边排序，取前十个用 LO(12) 初筛，再对优胜树做 NLO。只有改善才替换，直到一遍扫描没有改善。随后，各档用调整后的树增切或少切一条，再做 NLO，向相邻档提供候选。同一档只保留**总代价**（每个子任务的代价乘以子任务数）最低的树。这一轮得到的各档最好树成为下一轮的起点。默认两轮，`-refine 3` 做三轮。只有找到更好结果才替换对应文件，不另存顺切版或历轮副本。LO 初筛默认 10,000 步，可用 `--screen-steps` 修改；`--seed` 设置随机种子，默认为 1。
 
-`nestopt-plan [--input-mode on_demand|resident] NETWORK INPUT.tree [OUTPUT.json]` 不改变缩并树和切边集合，只决定各步的指标排列、矩阵乘法的左右操作数，以及各次乘法和必要拷贝的执行顺序。它只生成一套调度，默认写入标准输出，也可指定一个新的 JSON 文件；规划时不生成张量数据，不执行缩并。完整例子和逐字段说明见[执行计划格式](plan_format.zh-CN.md)。
+`nestopt-plan [--input-mode on_demand|resident] [--batch-layout outermost|strided] NETWORK INPUT.tree [OUTPUT.json]` 不改变缩并树和切边集合，只决定各步的指标排列、（批量）矩阵乘法的左右操作数，以及各次乘法和必要拷贝的执行顺序。它只生成一套调度，默认写入标准输出，也可指定一个新的 JSON 文件；规划时不生成张量数据，不执行缩并。普通二元边网络输出 `fixed-tree-gemm-v3`，含超边或开放输出超边的网络输出带 `b` 与 `--batch-layout`（默认 `outermost`，可选 `strided`）的 `fixed-tree-gemm-v4`。完整例子和逐字段说明见[执行计划格式](plan_format.zh-CN.md)。
 
 - `raw_legs`、`raw_shapes` 和 `dimensions` 描述原始行主序输入。在输入张量上固定 `slice_bonds` 的一组取值，余下的指标按 `leaf_axes` 排列。全部 `sectors` 个子任务共用这一份计划。内部切边（`sum_slice_bonds`）的不同取值需要求和，开放切边（`output_slice_bonds`）的不同取值对应输出张量的不同块。
 - 按需载入输入切片时用 `--input-mode on_demand`（默认）；全部原始输入常驻内存时用 `--input-mode resident`。文件头报告所选模式、总乘法次数、单个子任务的拷贝元素数和峰值元素数。峰值计入显式重排拷贝，不计后端额外工作区和合并子任务结果的缓冲区。

@@ -54,9 +54,12 @@ class GreedyBuilder {
 		nodes.reserve(lat.size());
 		std::map<Key, std::size_t, typename NetType::key_compare> slots(lat.key_comp());
 		for (const auto& [key, node] : lat) {
-			for (const auto& [ind_key, ind] : node.inds)
-				if (ind.edge_size() != 1 && (ind.edge_size() != 2 || ind.nb_key() == key))
-					throw std::invalid_argument("greedy builder requires binary bonds or dangling legs");
+			for (const auto& [ind_key, ind] : node.inds) {
+				int self_count = 0;
+				for (const auto& ep : ind.edge())
+					if (ep->second.node_itr->first == key && ++self_count > 1)
+						throw std::invalid_argument("greedy builder does not support self-loops");
+			}
 			slots.emplace(key, nodes.size());
 			nodes.push_back({key, tensor_log_size(node)});
 		}
@@ -72,17 +75,25 @@ class GreedyBuilder {
 		auto enqueue_neighbors = [&](std::size_t a, bool initial) {
 			std::map<std::size_t, std::pair<double, std::size_t>> shared;
 			for (const auto& [key, ind] : lat.at(nodes[a].key).inds) {
-				if (ind.edge_size() != 2 || !cost_domain::has_connection(ind.val))
+				if (ind.edge_size() < 2 || !cost_domain::has_connection(ind.val))
 					continue;
-				const auto b = slots.at(ind.nb_key());
-				if (!initial || a < b) {
-					shared[b].first += edge_log_size(ind.val);
-					++shared[b].second;
+				// A closed binary bond removes 2*ln(d) from |A|*|B|; a surviving hyperedge removes 1*ln(d).
+				const bool closes = ind.edge_size() == 2 && !ind.is_open_edge();
+				const double reduction = (closes ? 2. : 1.) * edge_log_size(ind.val);
+				for (const auto& ep : ind.edge()) {
+					const auto& nb_key = ep->second.node_itr->first;
+					if (nb_key == nodes[a].key)
+						continue;
+					const auto b = slots.at(nb_key);
+					if (!initial || a < b) {
+						shared[b].first += reduction;
+						++shared[b].second;
+					}
 				}
 			}
 			for (const auto& [b, bond] : shared) {
-				const auto [log_shared, multiplicity] = bond;
-				const double log_result = nodes[a].log_size + nodes[b].log_size - 2. * log_shared;
+				const auto [log_reduction, multiplicity] = bond;
+				const double log_result = nodes[a].log_size + nodes[b].log_size - log_reduction;
 				// Rust initially samples once per bond, then once per distinct new neighbor.
 				for (std::size_t i = 0; i < (initial ? multiplicity : 1); ++i) {
 					const auto [sign, score] = priority(nodes[a].log_size, nodes[b].log_size,

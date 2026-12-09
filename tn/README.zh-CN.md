@@ -34,6 +34,7 @@
 1. Scale：`linear scale` 或 `log scale`。
 2. Bond 数量，随后依次给出每个 bond 的维度。
 3. Tensor 数量，随后依次给出每个 tensor 的 indices：先写数量，再写对应的 bond ID。
+4. 可选的开放输出指标（用于将度数 $\ge 2$ 的超边保留在最终输出中）：`outputs <数量> <bond_id_0> ...`。出现一次的悬空指标始终自动保留为输出。
 
 Bond 和 tensor 的 ID 分别由它们在文件中的顺序确定，均从 0 开始。建议每个 bond 的维度独占一行，每个 tensor 的 indices 独占一行；读取时以空白分隔，不要求固定换行位置。数据文件不支持行内注释。
 
@@ -69,8 +70,8 @@ linear scale
 ## 输入约束
 
 - 网络至少包含一个 tensor；允许没有 indices 的 scalar tensor。
-- 每个 bond 必须出现在一个或两个不同 tensor 上。出现一次表示悬空指标，出现两次表示这两个 tensor 之间的连接。
-- 不支持连接三个及以上 tensor 的超边，也不允许同一个 tensor 重复包含同一个 bond。
+- 每个 bond 必须出现在至少一个 tensor 上。出现一次表示悬空输出指标；出现两次及以上表示普通边或超边（默认在全部关联张量汇合时闭合求和；若列在 `outputs` 中则作为开放输出超边保留到最终输出）。
+- 不允许同一个 tensor 重复包含同一个 bond，`outputs` 中也不允许重复 bond ID。
 - 所有 bond ID 必须在声明的 bond 数量范围内，不允许声明后没有任何 tensor 使用的 bond。
 - 不单独记录 tensor 大小；它由该 tensor 所有 indices 的维度乘积确定。
 

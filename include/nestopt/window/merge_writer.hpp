@@ -57,7 +57,7 @@ class MergeWriter {
 			value.leaf_num = a.node->val.leaf_num + b.node->val.leaf_num;
 			// The window root keeps its unchanged indices buffer.
 			if (node != window.root)
-				fake_contract(a.node->val.flat_inds, b.node->val.flat_inds, value.flat_inds);
+				fake_contract(a.node->val, b.node->val, value, window.flat_edges);
 			node->set_children(a.node, b.node);
 			slots_[std::min(left, right)] = {node, false};
 		}

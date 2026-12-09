@@ -23,6 +23,9 @@ struct TensorNetwork {
 	std::vector<int> bond_dimensions;
 	std::vector<double> log_bond_dimensions;
 	std::vector<std::vector<int>> node_indices;
+	// Optional: bonds kept open in the final output (in addition to degree-1 dangling legs).
+	// Allows open output hyperedges that touch two or more tensors.
+	std::vector<int> output_indices;
 
 	std::size_t node_count() const noexcept { return node_indices.size(); }
 	std::size_t bond_count() const noexcept {
@@ -50,21 +53,28 @@ struct TensorNetwork {
 					throw std::invalid_argument("log10 bond dimensions must be finite and nonnegative");
 		}
 		std::vector<int> last_node(bond_count(), -1);
-		std::vector<unsigned char> occurrences(bond_count(), 0);
+		std::vector<int> occurrences(bond_count(), 0);
 		for (int node = 0; node < static_cast<int>(node_count()); ++node) {
 			for (const int bond : node_indices[node]) {
 				if (bond < 0 || static_cast<std::size_t>(bond) >= bond_count())
 					throw std::invalid_argument("node index refers to an invalid bond id");
 				if (last_node[bond] == node)
 					throw std::invalid_argument("a bond cannot occur twice on the same node");
-				if (++occurrences[bond] > 2)
-					throw std::invalid_argument("a bond can connect at most two nodes");
+				++occurrences[bond];
 				last_node[bond] = node;
 			}
 		}
 		for (const auto count : occurrences)
 			if (count == 0)
 				throw std::invalid_argument("a bond must occur on at least one node");
+		std::vector<unsigned char> seen_output(bond_count(), 0);
+		for (const int bond : output_indices) {
+			if (bond < 0 || static_cast<std::size_t>(bond) >= bond_count())
+				throw std::invalid_argument("output index refers to an invalid bond id");
+			if (seen_output[bond])
+				throw std::invalid_argument("output indices must not contain duplicates");
+			seen_output[bond] = 1;
+		}
 	}
 };
 
@@ -87,6 +97,12 @@ inline std::ostream& operator<<(std::ostream& os, const TensorNetwork& network) 
 	for (const auto& indices : network.node_indices) {
 		os << indices.size();
 		for (const int bond : indices)
+			os << ' ' << bond;
+		os << '\n';
+	}
+	if (!network.output_indices.empty()) {
+		os << "outputs " << network.output_indices.size();
+		for (const int bond : network.output_indices)
 			os << ' ' << bond;
 		os << '\n';
 	}
@@ -140,6 +156,23 @@ inline std::istream& operator>>(std::istream& is, TensorNetwork& network) {
 			if (!(is >> bond))
 				return is;
 			indices.push_back(bond);
+		}
+	}
+	if (!is.eof())
+		is >> std::ws;
+	if (!is.eof()) {
+		std::string tag;
+		int out_count = 0;
+		if (!(is >> tag) || tag != "outputs" || !(is >> out_count) || out_count < 0 || out_count > bonds) {
+			is.setstate(std::ios::failbit);
+			return is;
+		}
+		parsed.output_indices.reserve(out_count);
+		for (int i = 0; i < out_count; ++i) {
+			int bond;
+			if (!(is >> bond))
+				return is;
+			parsed.output_indices.push_back(bond);
 		}
 	}
 	try {

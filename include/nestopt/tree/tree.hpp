@@ -94,10 +94,16 @@ inline std::istream& operator>>(std::istream& input, CompactTree& tree) {
 
 inline void validate_boundary(const TreeNode& node, const FlatEdges& flat_edges) {
 	int previous = -1;
-	for (const int edge : node.val.flat_inds) {
+	if (flat_edges.has_hyperedges && node.val.flat_counts.size() != node.val.flat_inds.size())
+		throw std::invalid_argument("node hyperedge counts must match index list size");
+	for (std::size_t i = 0; i < node.val.flat_inds.size(); ++i) {
+		const int edge = node.val.flat_inds[i];
 		if (edge <= previous || edge < 0 ||
 		    static_cast<std::size_t>(edge) >= flat_edges.edge_weight.size())
 			throw std::invalid_argument("node indices must contain sorted unique valid edge ids");
+		if (flat_edges.has_hyperedges &&
+		    (node.val.flat_counts[i] < 1 || node.val.flat_counts[i] >= flat_edges.edge_degree[edge]))
+			throw std::invalid_argument("node hyperedge count out of range");
 		previous = edge;
 	}
 }
@@ -172,6 +178,8 @@ template <typename LatType = TensorNetwork> class Tree {
 		network.validate();
 		flat_edges.edge_weight.reserve(network.bond_count());
 		flat_edges.edge_tag.assign(network.bond_count(), 0);
+		flat_edges.edge_degree.assign(network.bond_count(), 0);
+		flat_edges.has_hyperedges = false;
 		for (std::size_t bond = 0; bond < network.bond_count(); ++bond) {
 			double weight;
 			if (network.type == TensorNetwork::Scale::log)
@@ -182,10 +190,13 @@ template <typename LatType = TensorNetwork> class Tree {
 				weight = std::log10(static_cast<double>(network.bond_dimensions[bond]));
 			flat_edges.edge_weight.push_back(weight);
 		}
+		std::vector<unsigned char> is_output(network.bond_count(), 0);
+		for (const int bond : network.output_indices)
+			is_output[bond] = 1;
 		std::vector<std::unique_ptr<TreeNode>> nodes;
 		nodes.reserve(network.node_count());
 		leaves.reserve(network.node_count());
-		std::vector<std::array<int, 2>> endpoints(network.bond_count(), {-1, -1});
+		std::vector<std::vector<int>> endpoints(network.bond_count());
 		for (int id = 0; id < static_cast<int>(network.node_count()); ++id) {
 			auto leaf = std::make_unique<TreeNode>();
 			leaf->val.tensor_id = id;
@@ -193,8 +204,7 @@ template <typename LatType = TensorNetwork> class Tree {
 			std::sort(leaf->val.flat_inds.begin(), leaf->val.flat_inds.end());
 			for (const int bond : leaf->val.flat_inds) {
 				cost_domain::accumulate_weight(leaf->val.this_weight, flat_edges.edge_weight[bond]);
-				auto& ends = endpoints[bond];
-				(ends[0] == -1 ? ends[0] : ends[1]) = id;
+				endpoints[bond].push_back(id);
 			}
 			leaf->val.hist_max_weight = leaf->val.this_weight;
 			working_lat.emplace(id, typename WorkingLatType::NodeType(id, leaf.get()));
@@ -202,11 +212,27 @@ template <typename LatType = TensorNetwork> class Tree {
 			nodes.push_back(std::move(leaf));
 		}
 		for (int bond = 0; bond < static_cast<int>(network.bond_count()); ++bond) {
-			const auto [first, second] = endpoints[bond];
-			if (second == -1)
-				working_lat.add_ind(first, bond, flat_edges.edge_weight[bond]);
-			else
-				working_lat.add_edge(first, second, bond, bond, flat_edges.edge_weight[bond]);
+			const auto& ends = endpoints[bond];
+			const bool open = ends.size() == 1 || is_output[bond] != 0;
+			const int degree = static_cast<int>(ends.size()) + (open ? 1 : 0);
+			flat_edges.edge_degree[bond] = degree;
+			if (degree > 2)
+				flat_edges.has_hyperedges = true;
+			if (ends.size() == 1) {
+				working_lat.add_ind(ends[0], bond, flat_edges.edge_weight[bond]);
+			} else if (ends.size() == 2 && !open) {
+				working_lat.add_edge(ends[0], ends[1], bond, bond, flat_edges.edge_weight[bond]);
+			} else {
+				std::vector<std::pair<int, int>> hyper_ends;
+				hyper_ends.reserve(ends.size());
+				for (int node_id : ends)
+					hyper_ends.emplace_back(node_id, bond);
+				working_lat.add_hyperedge(hyper_ends, flat_edges.edge_weight[bond], open);
+			}
+		}
+		if (flat_edges.has_hyperedges) {
+			for (auto& node : nodes)
+				node->val.flat_counts.assign(node->val.flat_inds.size(), 1);
 		}
 		for (const auto& edge : working_lat.edges)
 			working_edge_ids_.emplace(&edge, edge.front()->first);
@@ -219,10 +245,12 @@ template <typename LatType = TensorNetwork> class Tree {
 		if (lat.empty())
 			throw std::invalid_argument("tensor network must contain at least one node");
 		for (const auto& edge : lat.edges) {
-			if (edge.size() != 1 && edge.size() != 2)
-				throw std::invalid_argument("only dangling and two-ended edges are supported");
-			if (edge.size() == 2 && edge[0]->second.node_itr == edge[1]->second.node_itr)
-				throw std::invalid_argument("self edges must be traced before constructing Tree");
+			if (edge.empty())
+				throw std::invalid_argument("edges must have at least one endpoint");
+			for (std::size_t i = 0; i < edge.size(); ++i)
+				for (std::size_t j = i + 1; j < edge.size(); ++j)
+					if (edge[i]->second.node_itr == edge[j]->second.node_itr)
+						throw std::invalid_argument("self edges must be traced before constructing Tree");
 		}
 
 		// Keep allocations owned until the complete network and tensor indices exist.
@@ -245,12 +273,23 @@ template <typename LatType = TensorNetwork> class Tree {
 
 		flat_edges.edge_weight.reserve(working_lat.edges.size());
 		flat_edges.edge_tag.assign(working_lat.edges.size(), 0);
+		flat_edges.edge_degree.reserve(working_lat.edges.size());
+		flat_edges.has_hyperedges = false;
 		for (const auto& edge : working_lat.edges) {
 			const int id = static_cast<int>(flat_edges.edge_weight.size());
 			flat_edges.edge_weight.push_back(edge.front()->second.val);
+			const bool open = edge.size() == 1 || edge.open;
+			const int degree = static_cast<int>(edge.size()) + (open ? 1 : 0);
+			flat_edges.edge_degree.push_back(degree);
+			if (degree > 2)
+				flat_edges.has_hyperedges = true;
 			working_edge_ids_.emplace(&edge, id);
 			for (const auto ind : edge)
 				ind->second.node_itr->second.val->val.flat_inds.push_back(id);
+		}
+		if (flat_edges.has_hyperedges) {
+			for (auto& node : nodes)
+				node->val.flat_counts.assign(node->val.flat_inds.size(), 1);
 		}
 		leaves.reserve(nodes.size());
 		for (const auto& node : nodes)
@@ -295,10 +334,18 @@ template <typename LatType = TensorNetwork> class Tree {
 			const auto first = edge.front();
 			if (edge.size() == 1) {
 				working.add_ind(first->second.node_itr->first, first->first, first->second.val);
-			} else {
+				working.edges.back().open = edge.open;
+				working.edges.back().front()->second.is_open = first->second.is_open;
+			} else if (edge.size() == 2 && !edge.open) {
 				const auto second = edge.back();
 				working.add_edge(first->second.node_itr->first, second->second.node_itr->first,
 				                 first->first, second->first, first->second.val);
+			} else {
+				std::vector<std::pair<typename LatType::NodeKeyType, typename LatType::EdgeKeyType>> endpoints;
+				endpoints.reserve(edge.size());
+				for (const auto ind : edge)
+					endpoints.emplace_back(ind->second.node_itr->first, ind->first);
+				working.add_hyperedge(endpoints, first->second.val, edge.open);
 			}
 			working.edges.back().tag = edge.tag;
 			saved.working_edge_ids_.emplace(&working.edges.back(), source.working_edge_ids_.at(&edge));
@@ -482,6 +529,8 @@ template <typename LatType = TensorNetwork> class Tree {
 		leaves.clear();
 		flat_edges.edge_weight.clear();
 		flat_edges.edge_tag.clear();
+		flat_edges.edge_degree.clear();
+		flat_edges.has_hyperedges = false;
 		slices.clear();
 		working_edge_ids_.clear();
 	}
@@ -505,11 +554,13 @@ template <typename LatType = TensorNetwork> class Tree {
 				pending.pop_back();
 				group.push_back(current);
 				for (const auto& [edge, ind] : nodes.at(current)->inds) {
-					if (ind.edge_size() != 2 || !cost_domain::has_connection(ind.val))
+					if (ind.edge_size() < 2 || !cost_domain::has_connection(ind.val))
 						continue;
-					auto* neighbor = ind.nb_node()->second.val;
-					if (visited.insert(neighbor).second)
-						pending.push_back(neighbor);
+					for (const auto& ep : ind.edge()) {
+						auto* neighbor = ep->second.node_itr->second.val;
+						if (neighbor != current && visited.insert(neighbor).second)
+							pending.push_back(neighbor);
+					}
 				}
 			}
 		}

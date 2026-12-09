@@ -1,6 +1,6 @@
 # NestOpt
 
-[![Version v1.0](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.0) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks)
+[![Version v1.1](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.1) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 

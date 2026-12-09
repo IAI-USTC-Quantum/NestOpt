@@ -17,11 +17,14 @@ struct ExecutionPlan {
 	Axes slice_bonds, sum_slice_bonds, output_slice_bonds, output_axes;
 	Count sectors = 1, multiplications, copied_elements_per_slice, peak_elements;
 	InputMode input_mode = InputMode::on_demand;
+	BatchLayout batch_layout = BatchLayout::outermost;
+	bool has_hyperedges = false;
 	std::vector<Step> steps;
 };
 
 inline ExecutionPlan make_plan(const TensorNetwork& net, const CompactTree& tree,
-                               InputMode input_mode = InputMode::on_demand) {
+                               InputMode input_mode = InputMode::on_demand,
+                               BatchLayout batch_layout = BatchLayout::outermost) {
 	net.validate();
 	const auto n = net.node_count();
 	if (tree.contractions.size() != n - 1)
@@ -30,6 +33,7 @@ inline ExecutionPlan make_plan(const TensorNetwork& net, const CompactTree& tree
 		throw std::invalid_argument("too many tensors for execution task IDs");
 	ExecutionPlan p;
 	p.input_mode = input_mode;
+	p.batch_layout = batch_layout;
 	p.raw_legs = net.node_indices;
 	std::vector<double> logs;
 	for (std::size_t e = 0; e < net.bond_count(); ++e) {
@@ -55,15 +59,23 @@ inline ExecutionPlan make_plan(const TensorNetwork& net, const CompactTree& tree
 		active[a] = static_cast<int>(children.size()) - 1;
 		active[b] = -1;
 	}
-	std::vector<int> incidence(net.bond_count());
+	std::vector<int> incidence(net.bond_count(), 0);
 	for (const auto& axes : p.raw_legs) for (int e : axes) ++incidence[e];
+	std::vector<bool> in_output(net.bond_count(), false);
+	for (int e : net.output_indices) in_output[e] = true;
+	std::vector<bool> is_open_output(net.bond_count(), false);
+	for (std::size_t e = 0; e < net.bond_count(); ++e) {
+		is_open_output[e] = (incidence[e] == 1) || in_output[e];
+		if (incidence[e] > 2 || (incidence[e] >= 2 && in_output[e]))
+			p.has_hyperedges = true;
+	}
 	detail::AxisSet cuts;
 	for (auto [e, logd] : tree.slices) {
 		if (e < 0 || std::size_t(e) >= logs.size() || !cuts.insert(e).second || !std::isfinite(logd) ||
 		    std::abs(logd - logs[e]) > std::max(1.e-5, 1.e-9 * std::max(std::abs(logd), std::abs(logs[e]))))
 			throw std::invalid_argument("invalid sliced bond ID or dimension");
 		p.slice_bonds.push_back(e);
-		(incidence[e] == 2 ? p.sum_slice_bonds : p.output_slice_bonds).push_back(e);
+		(is_open_output[e] ? p.output_slice_bonds : p.sum_slice_bonds).push_back(e);
 		p.sectors = p.sectors * p.dimensions[e];
 	}
 	Count backing;
@@ -72,7 +84,8 @@ inline ExecutionPlan make_plan(const TensorNetwork& net, const CompactTree& tree
 		p.raw_shapes.push_back(detail::shape(axes, p.dimensions));
 		if (input_mode == InputMode::resident) backing += detail::volume(axes, p.dimensions);
 	}
-	auto layout = detail::optimize_layout(children, p.dimensions, p.leaf_axes, p.raw_legs);
+	auto layout = detail::optimize_layout(children, p.dimensions, p.leaf_axes, p.raw_legs,
+	                                      incidence, is_open_output, batch_layout, p.has_hyperedges);
 	auto schedule = detail::schedule(children, layout, n, input_mode, backing);
 	p.peak_elements = std::move(schedule.peak);
 	p.output_axes = std::move(layout.output);
@@ -95,7 +108,7 @@ inline ExecutionPlan make_plan(const TensorNetwork& net, const CompactTree& tree
 			auto& op = layout.products[t - n];
 			// Copies already ran at their scheduled positions. Views need no storage.
 			for (int c : {op.left, op.right}) if (!layout.packed[c]) permute(c, false);
-			p.multiplications += op.m * op.k * op.n;
+			p.multiplications += op.b * op.m * op.k * op.n;
 			p.steps.emplace_back(std::move(op));
 			break;
 		}

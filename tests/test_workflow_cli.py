@@ -70,14 +70,17 @@ def execute(plan):
             else:
                 assert kind == "contract"
                 a, b, v = op["left"], op["right"], op["out"]
+                batch = op.get("b", 1)
                 m, k, n, shape = op["m"], op["k"], op["n"], op["out_shape"]
                 _, left = live.pop(a)
                 _, right = live.pop(b)
-                assert len(left) == m*k and len(right) == k*n and math.prod(shape) == m*n
-                live[v] = shape, [sum(left[i*k+l] * right[l*n+j] for l in range(k))
-                                  for i in range(m) for j in range(n)]
-                products += m*k*n
-                storage[v] = m*n
+                assert len(left) == batch*m*k and len(right) == batch*k*n and math.prod(shape) == batch*m*n
+                live[v] = shape, [
+                    sum(left[(bi*m + i)*k + l] * right[(bi*k + l)*n + j] for l in range(k))
+                    for bi in range(batch) for i in range(m) for j in range(n)
+                ]
+                products += batch*m*k*n
+                storage[v] = batch*m*n
                 peak = max(peak, used + storage[v])
                 used += storage[v] - storage.pop(a) - storage.pop(b)
         assert peak == plan["peak_elements"] and copied == plan["copied_elements_per_slice"]
@@ -200,6 +203,71 @@ def main(slicer, planner, tmp):
     net.write_text("log scale\n1\n0.1\n1\n1 0\n")
     tree.write_text("0\n")
     run([planner, net, tree], False)
+
+    # Hyperedge + open output hyperedge + slicing + batch-layout (outermost vs strided) execution checks.
+    def plan_v4(network, tree_path, mode=None, batch_layout=None):
+        flags = []
+        if mode:
+            flags += ["--input-mode", mode]
+        if batch_layout:
+            flags += ["--batch-layout", batch_layout]
+        result = json.loads(run([planner, *flags, network, tree_path]).stdout)
+        assert result["schema"] == "fixed-tree-gemm-v4"
+        assert result["input_mode"] == (mode or "on_demand")
+        assert result["batch_layout"] == (batch_layout or "outermost")
+        assert list(result)[-1] == "steps"
+        return result
+
+    # Invalid --batch-layout CLI options.
+    hnet, htree = tmp / "hyper.txt", tmp / "hyper.tree"
+    # 4-tensor hypergraph:
+    #   bond 0 (dim 2): deg-4 closed hyperedge (T0, T1, T2, T3)
+    #   bond 1 (dim 3): deg-3 open output hyperedge (T0, T1, T3)
+    #   bond 2 (dim 2): deg-2 contracted bond (T0, T1)
+    #   bond 3 (dim 2): deg-2 open output hyperedge (T1, T2)
+    #   bond 4 (dim 1): deg-3 unit-dim closed hyperedge (T0, T1, T2)
+    #   bond 5 (dim 2): dangling leg on T3
+    hnet.write_text(
+        "linear scale\n6\n2 3 2 2 1 2\n4\n"
+        "4 1 0 2 4\n"
+        "5 3 0 1 2 4\n"
+        "3 0 3 4\n"
+        "3 5 1 0\n"
+        "outputs 2 1 3\n"
+    )
+    htree.write_text("3\n0 1\n0 2\n0 3\n0\n")
+    for args in (["--batch-layout"], ["--batch-layout", "invalid"],
+                 ["--batch-layout=outermost", "--batch-layout", "strided"]):
+        bad = run([planner, hnet, htree, *args], False)
+        assert "--batch-layout" in bad.stderr and not bad.stdout
+
+    for mode in (None, "resident"):
+        for bl in (None, "outermost", "strided"):
+            p = plan_v4(hnet, htree, mode=mode, batch_layout=bl)
+            assert sorted(p["output_axes"]) == [1, 3, 5]
+            assert any(s["op"] == "contract" and s["b"] > 1 for s in p["steps"])
+            execute(p)
+
+    # Slice both a closed deg-4 hyperedge (0 -> sum_slice_bonds) and an open output hyperedge (1 -> output_slice_bonds).
+    htree.write_text(f"3\n0 1\n0 2\n0 3\n2\n0 {math.log10(2)}\n1 {math.log10(3)}\n")
+    for mode in ("on_demand", "resident"):
+        for bl in ("outermost", "strided"):
+            ps = plan_v4(hnet, htree, mode=mode, batch_layout=bl)
+            assert ps["sum_slice_bonds"] == [0] and ps["output_slice_bonds"] == [1]
+            assert ps["sectors"] == 6
+            execute(ps)
+
+    # Direct outermost vs strided copy-count comparison on (F, B, K) operand:
+    # T0=[1(F=4), 0(B=3), 2(K=5)], T1=[0(B=3), 2(K=5), 3(F=2)], T2=[0(B=3)]
+    hnet.write_text("linear scale\n4\n3 4 5 2\n3\n3 1 0 2\n3 0 2 3\n1 0\n")
+    htree.write_text("2\n0 1\n0 2\n0\n")
+    p_out = plan_v4(hnet, htree, batch_layout="outermost")
+    p_str = plan_v4(hnet, htree, batch_layout="strided")
+    assert p_out["multiplications"] == p_str["multiplications"] == 144
+    assert p_out["copied_elements_per_slice"] == 60
+    assert p_str["copied_elements_per_slice"] == 0
+    execute(p_out)
+    execute(p_str)
 
 
 if __name__ == "__main__":

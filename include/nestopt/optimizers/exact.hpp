@@ -56,19 +56,18 @@ class ExactOptimizer {
 			return true;
 		}
 
-		const int size = static_cast<int>(count);
-		reduce_weight(leaves, weight_, window.flat_edges);
+		reduce_window_weights(leaves, weights_, window.flat_edges);
 		workspace_.deadline = deadline;
 		try {
 			detail::check_exact_deadline(deadline);
 			if (squeeze)
-				run_squeeze_dp(weight_, size, connected, *squeeze, rand, workspace_);
+				run_squeeze_dp(weights_, connected, *squeeze, rand, workspace_);
 			else if (transfer.enabled()) {
 				// The supplied cap is in FLOPs, not in the units of the joint search.
 				const double cap = cost < 0. ? cost : transfer.score(*window.internal_nodes);
-				run_breadth_first(weight_, size, connected, cap, randomness, rand, workspace_, transfer);
+				run_breadth_first(weights_, connected, cap, randomness, rand, workspace_, transfer);
 			} else
-				run_breadth_first(weight_, size, connected, cost, randomness, rand, workspace_);
+				run_breadth_first(weights_, connected, cost, randomness, rand, workspace_);
 		} catch (const detail::ExactTimeLimit&) {
 			timed_out = true;
 			return false; // No merges have been written back.
@@ -79,15 +78,14 @@ class ExactOptimizer {
 
 		merges_.clear();
 		merges_.reserve(count - 1);
-		emit_merge_records(merges_, workspace_.weight_rec, workspace_.left_child,
-		                        workspace_.right_child, full);
+		emit_merge_records(merges_, workspace_, full);
 		writer_.apply(window, leaves, merges_);
 		agent.clear_available_nodes();
 		return true;
 	}
 
   private:
-	std::vector<double> weight_;
+	WindowWeights weights_;
 	breadth_first_workspace workspace_;
 	std::vector<MergeRecord> merges_;
 	MergeWriter writer_;

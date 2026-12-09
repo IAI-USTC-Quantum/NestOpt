@@ -4,7 +4,9 @@
 #include "nestopt/kernels/exact/breadth_first.hpp"
 #include "nestopt/builders/common.hpp"
 #include <assert/assert.hpp>
+#include <bit>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,16 +23,16 @@ inline int emit_builder_contractions(std::vector<std::pair<int, int>>& result,
 	return left;
 }
 
-inline std::vector<std::pair<int, int>> exact_builder_contractions(const std::vector<double>& weight,
-                                                                 int size, double cost_cap,
+inline std::vector<std::pair<int, int>> exact_builder_contractions(const WindowWeights& weights,
+                                                                 double cost_cap,
                                                                  std::default_random_engine& rand) {
 	static thread_local breadth_first_workspace workspace;
-	run_breadth_first(weight, size, false, cost_cap, 0.02, rand, workspace);
-	const int full = (1 << size) - 1;
+	run_breadth_first(weights, false, cost_cap, 0.02, rand, workspace);
+	const int full = (1 << weights.size) - 1;
 	UTIL_ASSERT("ctree", TN_CHECK_LEVEL >= 0, workspace.calculated[full], "exact builder failed!")
 	// Keep the result independent of scratch before invoking user callbacks.
 	std::vector<std::pair<int, int>> contractions;
-	contractions.reserve(size - 1);
+	contractions.reserve(weights.size - 1);
 	emit_builder_contractions(contractions, workspace, full);
 	return contractions;
 }
@@ -42,15 +44,11 @@ contract_breadth_first(NetType& lat, const typename NetType::NodeKeySetType& par
                        std::default_random_engine& R, absorb_type&& absorb_fun,
                        contract_type&& contract_fun, double cost_cap = -1.) {
 
-	int g_size = part.size();
-	std::vector<double> weight(g_size * g_size, cost_domain::weight_identity());
-	std::vector<typename NetType::NodeKeyType> names(g_size);
-	int i = 0;
-	for (auto& p : part) {
-		lat[p].set_tag(i);
-		names[i] = p;
-		i++;
-	}
+	const int g_size = static_cast<int>(part.size());
+	std::vector<typename NetType::NodeKeyType> names;
+	names.reserve(g_size);
+	for (auto& p : part)
+		names.push_back(p);
 	if (g_size == 1)
 		return names[0];
 	if (g_size == 2) {
@@ -58,18 +56,48 @@ contract_breadth_first(NetType& lat, const typename NetType::NodeKeySetType& par
 		return names[0];
 	}
 
-	i = 0;
-	for (auto& p : part) {
-		lat[p].const_visit_ind([&](auto& ind, auto& temp) {
-			cost_domain::accumulate_weight(weight[g_size * i + temp], ind.val);
-			if (i != temp) // in this case, the index is not dangling
-				cost_domain::accumulate_weight(weight[g_size * i + i], ind.val);
-		});
-		lat[p].set_tag(i);
-		i++;
+	WindowWeights weights;
+	weights.size = g_size;
+	weights.binary.assign(g_size * g_size, cost_domain::weight_identity());
+	struct TouchedEdge {
+		const typename NetType::EdgeType* edge;
+		int mask;
+		double val;
+	};
+	std::vector<TouchedEdge> touched;
+	for (int i = 0; i < g_size; ++i)
+		lat[names[i]].set_tag(-1);
+	for (int i = 0; i < g_size; ++i) {
+		const int bit = 1 << i;
+		for (const auto& [k, ind] : lat[names[i]].inds) {
+			auto& edge = *ind.edge_itr;
+			if (edge.tag < 0) {
+				edge.tag = static_cast<int>(touched.size());
+				touched.push_back({&edge, bit, ind.val});
+			} else {
+				touched[edge.tag].mask |= bit;
+			}
+		}
+	}
+	for (const auto& entry : touched) {
+		entry.edge->tag = 0;
+		const int pop = std::popcount(static_cast<unsigned>(entry.mask));
+		const bool external = entry.edge->open || static_cast<int>(entry.edge->size()) > pop;
+		if (pop == 1) {
+			const int i = std::countr_zero(static_cast<unsigned>(entry.mask));
+			cost_domain::accumulate_weight(weights.binary[i * g_size + i], entry.val);
+		} else if (pop == 2 && !external) {
+			const int i = std::countr_zero(static_cast<unsigned>(entry.mask));
+			const int j = std::countr_zero(static_cast<unsigned>(entry.mask ^ (1 << i)));
+			cost_domain::accumulate_weight(weights.binary[i * g_size + i], entry.val);
+			cost_domain::accumulate_weight(weights.binary[j * g_size + j], entry.val);
+			cost_domain::accumulate_weight(weights.binary[i * g_size + j], entry.val);
+		} else {
+			weights.hyperedges.push_back({entry.mask, entry.val, external});
+		}
 	}
 
-	const auto contractions = exact_builder_contractions(weight, g_size, cost_cap, R);
+	const auto contractions = exact_builder_contractions(weights, cost_cap, R);
 	for (const auto& [left, right] : contractions)
 		lat.absorb(names[left], names[right], absorb_fun, contract_fun);
 	return names[contractions.back().first];

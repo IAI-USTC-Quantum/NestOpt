@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(nestopt VERSION 1.0 LANGUAGES CXX)
+project(nestopt VERSION 1.1 LANGUAGES CXX)
 
 set(NESTOPT_UTILITIES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/utilities"
 	CACHE PATH "Path to utilities (defaults to the bundled copy)")
@@ -127,7 +127,7 @@ if(NESTOPT_BUILD_TESTS)
 				-P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_dependencies.cmake)
 		endif()
 	endif()
-	foreach(name IN ITEMS option periodic_timer budget_timer logsum tree_window window_strategies tree_exact tree_ordered tree_slice squeeze transfer greedy_builder simulated_annealing slice_annealing restarts forest nested components cotengra_optimizers solver)
+	foreach(name IN ITEMS option periodic_timer budget_timer logsum tree_window window_strategies tree_exact tree_ordered tree_slice squeeze transfer greedy_builder simulated_annealing slice_annealing restarts forest nested components cotengra_optimizers solver hyperedge)
 		add_executable(test_${name} tests/test_${name}.cpp)
 		target_link_libraries(test_${name} PRIVATE nestopt::core)
 		set_target_properties(test_${name} PROPERTIES OUTPUT_NAME test_${name}.out)

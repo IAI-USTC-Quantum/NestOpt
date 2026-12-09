@@ -180,28 +180,83 @@ inline Rotation3Result attempt_rotation3(TreeNode* lower, bool exchange_left,
 	auto* sibling = lower_is_left ? upper->right_child : upper->left_child;
 	auto* exchanged = exchange_left ? lower->left_child : lower->right_child;
 	auto* kept = exchange_left ? lower->right_child : lower->left_child;
-	double bond = cost_domain::weight_identity();
-	bool connected = false;
-	auto i = sibling->val.flat_inds.begin(), j = kept->val.flat_inds.begin();
-	while (i != sibling->val.flat_inds.end() && j != kept->val.flat_inds.end()) {
-		if (*i < *j) ++i;
-		else if (*j < *i) ++j;
-		else {
-			const double weight = edges.edge_weight[*i];
-			cost_domain::accumulate_weight(bond, weight);
-			connected |= cost_domain::has_connection(weight);
-			++i;
-			++j;
+	double lower_weight;
+	double lower_cost;
+	double upper_cost;
+	if (!edges.has_hyperedges) {
+		double bond = cost_domain::weight_identity();
+		bool connected = false;
+		auto i = sibling->val.flat_inds.begin(), j = kept->val.flat_inds.begin();
+		while (i != sibling->val.flat_inds.end() && j != kept->val.flat_inds.end()) {
+			if (*i < *j) ++i;
+			else if (*j < *i) ++j;
+			else {
+				const double weight = edges.edge_weight[*i];
+				cost_domain::accumulate_weight(bond, weight);
+				connected |= cost_domain::has_connection(weight);
+				++i;
+				++j;
+			}
+		}
+		if (require_connected && !connected)
+			return {};
+		lower_weight = cost_domain::contracted_weight(
+		    sibling->val.this_weight, kept->val.this_weight, bond);
+		lower_cost = cost_domain::contraction_cost_from_weights(
+		    lower_weight, sibling->val.this_weight, kept->val.this_weight);
+		upper_cost = cost_domain::contraction_cost_from_weights(
+		    upper->val.this_weight, lower_weight, exchanged->val.this_weight);
+	} else {
+		// Allocation-free 3-way sorted scan over sibling, kept, and exchanged.
+		// Any edge touching exchanged cannot close inside (sibling, kept), so
+		// I(new_lower) \cap I(exchanged) == (I(sibling) \cup I(kept)) \cap I(exchanged).
+		const auto& si = sibling->val.flat_inds;
+		const auto& sc = sibling->val.flat_counts;
+		const auto& ki = kept->val.flat_inds;
+		const auto& kc = kept->val.flat_counts;
+		const auto& ei = exchanged->val.flat_inds;
+		const std::size_t sn = si.size(), kn = ki.size(), en = ei.size();
+		std::size_t a = 0, b = 0, c = 0;
+		double lower_shared = cost_domain::weight_identity();
+		double lower_closed = cost_domain::weight_identity();
+		double upper_shared = cost_domain::weight_identity();
+		bool connected = false;
+		while (a < sn || b < kn || c < en) {
+			int e = std::numeric_limits<int>::max();
+			if (a < sn && si[a] < e) e = si[a];
+			if (b < kn && ki[b] < e) e = ki[b];
+			if (c < en && ei[c] < e) e = ei[c];
+			const bool in_s = a < sn && si[a] == e;
+			const bool in_k = b < kn && ki[b] == e;
+			const bool in_e = c < en && ei[c] == e;
+			int cnt_sk = 0;
+			if (in_s) cnt_sk += sc[a++];
+			if (in_k) cnt_sk += kc[b++];
+			if (in_e) ++c;
+			const double weight = edges.edge_weight[e];
+			if (in_s && in_k) {
+				cost_domain::accumulate_weight(lower_shared, weight);
+				connected |= cost_domain::has_connection(weight);
+				if (cnt_sk == edges.edge_degree[e])
+					cost_domain::accumulate_weight(lower_closed, weight);
+			}
+			if (in_e && (in_s || in_k))
+				cost_domain::accumulate_weight(upper_shared, weight);
+		}
+		if (require_connected && !connected)
+			return {};
+		if constexpr (cost_domain::is_linear) {
+			const double lower_cost_sqrt = sibling->val.this_weight * kept->val.this_weight / lower_shared;
+			lower_weight = lower_cost_sqrt / lower_closed;
+			lower_cost = lower_cost_sqrt * lower_cost_sqrt;
+			const double upper_cost_sqrt = lower_weight * exchanged->val.this_weight / upper_shared;
+			upper_cost = upper_cost_sqrt * upper_cost_sqrt;
+		} else {
+			lower_cost = sibling->val.this_weight + kept->val.this_weight - lower_shared;
+			lower_weight = lower_cost - lower_closed;
+			upper_cost = lower_weight + exchanged->val.this_weight - upper_shared;
 		}
 	}
-	if (require_connected && !connected)
-		return {};
-	const double lower_weight = cost_domain::contracted_weight(
-	    sibling->val.this_weight, kept->val.this_weight, bond);
-	const double lower_cost = cost_domain::contraction_cost_from_weights(
-	    lower_weight, sibling->val.this_weight, kept->val.this_weight);
-	const double upper_cost = cost_domain::contraction_cost_from_weights(
-	    upper->val.this_weight, lower_weight, exchanged->val.this_weight);
 	double before, after;
 	if constexpr (energy == RotationEnergy::local) {
 		before = cost_domain::combine_cost(lower->val.this_cost, upper->val.this_cost);
@@ -234,7 +289,7 @@ inline Rotation3Result attempt_rotation3(TreeNode* lower, bool exchange_left,
 	lower_value.leaf_num = sibling->val.leaf_num + kept->val.leaf_num;
 	lower_value.this_weight = lower_weight;
 	lower_value.this_cost = lower_cost;
-	fake_contract(sibling->val.flat_inds, kept->val.flat_inds, lower_value.flat_inds);
+	fake_contract(sibling->val, kept->val, lower_value, edges);
 	// Upper keeps the same boundary, weight and node counts. Aggregate caches
 	// are repaired at observation boundaries or when the local SA batch ends.
 	upper->val.this_cost = upper_cost;

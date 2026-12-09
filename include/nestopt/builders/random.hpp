@@ -33,9 +33,13 @@ class RandomBuilder {
 		typename NetType::NodeKeySetType nbs;
 		auto it1 = lat.find(p);
 		for (auto& e : it1->second.inds) {
-			if (e.second.edge_size() == 2 && cost_domain::has_connection(e.second.val) &&
-			    left.contains(e.second.nb_key()) && p != e.second.nb_key())
-				nbs.insert(e.second.nb_key());
+			if (e.second.edge_size() < 2 || !cost_domain::has_connection(e.second.val))
+				continue;
+			for (auto& ep : e.second.edge()) {
+				const auto& nb_key = ep->second.node_itr->first;
+				if (nb_key != p && left.contains(nb_key))
+					nbs.insert(nb_key);
+			}
 		}
 		if (nbs.size() > 0) {
 			std::vector<typename NetType::NodeKeyType> nb;

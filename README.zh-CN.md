@@ -1,6 +1,6 @@
 # NestOpt
 
-[![版本 v1.0](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.0) [![C++23](docs/badges/cpp.svg)](#快速开始) [![数据集：38 个张量网络](docs/badges/dataset.svg)](tn/README.zh-CN.md#数据列表)
+[![版本 v1.1](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.1) [![C++23](docs/badges/cpp.svg)](#快速开始) [![数据集：38 个张量网络](docs/badges/dataset.svg)](tn/README.zh-CN.md#数据列表)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 

@@ -117,7 +117,20 @@ class State {
 				stack_.pop_back();
 				const auto& left = trial_[stack_.back()];
 				stack_.pop_back();
-				v.local = cd::contraction_cost_from_weights(w, left.weight, right.weight);
+				double local = node->val.this_cost;
+				if (contains_edge(node->left_child, incoming) || contains_edge(node->right_child, incoming)) {
+					if constexpr (cd::is_linear)
+						local /= wi * wi;
+					else
+						local -= wi;
+				}
+				if (contains_edge(node->left_child, outgoing) || contains_edge(node->right_child, outgoing)) {
+					if constexpr (cd::is_linear)
+						local *= wo * wo;
+					else
+						local += wo;
+				}
+				v.local = local;
 				v.total = cd::combine_cost(left.total, right.total, v.local);
 				v.peak = std::max({w, left.peak, right.peak});
 			}

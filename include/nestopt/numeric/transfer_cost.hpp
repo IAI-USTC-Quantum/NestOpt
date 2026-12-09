@@ -42,8 +42,9 @@ class AllPermuteCost {
 	template <typename Nodes> double score(const Nodes& nodes) const {
 		double total = cost_domain::additive_zero();
 		for (const auto* n : nodes)
-			total = cost_domain::combine_cost(total, (*this)(n->val.this_weight,
-			    n->left_child->val.this_weight, n->right_child->val.this_weight));
+			total = cost_domain::combine_cost(total, combine(n->val.this_cost,
+			    transfer(n->val.this_weight, n->left_child->val.this_weight,
+			             n->right_child->val.this_weight)));
 		return total;
 	}
 
