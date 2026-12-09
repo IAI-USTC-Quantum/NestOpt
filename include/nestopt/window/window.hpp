@@ -71,6 +71,13 @@ template <typename LatType = TensorNetwork> struct TreeWindow {
 	// Active caller only; restored when Agent::optimize returns.
 	TreeWindow* parent = nullptr;
 
+  private:
+	// Set only by Agent::choose_sub_window so Agent::optimize can skip redundant
+	// boundary walks in release builds for freshly chosen sub-windows.
+	const TreeWindow* trusted_parent_ = nullptr;
+
+  public:
+
 	TreeWindow(Tree<LatType>& tree, TreeNode* root, std::vector<TreeNode*> leaves)
 	    : root(root), leaves(std::make_shared<std::vector<TreeNode*>>(std::move(leaves))),
 	      internal_nodes(std::make_shared<std::vector<TreeNode*>>()),

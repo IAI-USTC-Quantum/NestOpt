@@ -211,7 +211,7 @@ struct breadth_first_workspace {
 		if (size <= 8)
 			incident_sum.resize(0);
 		else
-			incident_sum.resize(table_size);
+			incident_sum.resize(comb_size);
 		calculated.resize(comb_size);
 		left_child.resize(comb_size);
 		right_child.resize(comb_size);
@@ -445,6 +445,10 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 	const auto* const split_values = splits.values.data();
 	const double soft_cost_cap =
 	    cost_domain::cost_cap_slack_threshold(cost_cap, randomness * size + 1e-5);
+	const double rand_upper_factor =
+	    cost_domain::is_linear ? cost_domain::pow10_small(randomness) : randomness;
+	const double soft_pre_reject =
+	    cost_domain::is_linear ? soft_cost_cap * rand_upper_factor : soft_cost_cap + rand_upper_factor;
 	const double random_scale =
 	    randomness / (static_cast<double>(R.max()) - static_cast<double>(R.min()) + 1.);
 	int total, sub, complement;
@@ -459,8 +463,9 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 				continue;
 			}
 		}
-		bool total_calculated = false;
-		double total_best = cost_domain::additive_zero();
+		int best_sub = -1;
+		double accept_threshold = soft_cost_cap;
+		double pre_reject_cost = soft_pre_reject;
 		const auto* split_ptr = split_values + split_offsets[total];
 		const auto* const split_end = split_values + split_offsets[total + 1];
 		for (; split_ptr != split_end; ++split_ptr) {
@@ -473,9 +478,6 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 			const double complement_total_cost = cost_total_data[complement];
 			this_cost = merge_cost(total, sub, complement);
 			if constexpr (HasCostCap) {
-				const double accept_threshold = total_calculated ? total_best : soft_cost_cap;
-				const double pre_reject_cost =
-				    cost_domain::random_upper_bound(accept_threshold, randomness);
 				if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, sub_total_cost,
 				                     complement_total_cost)) {
 					continue;
@@ -483,16 +485,13 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 				const double randomized_cost =
 				    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
 				if (randomized_cost < accept_threshold) {
-					total_calculated = true;
-					total_best = randomized_cost;
-					cost_total_data[total] = randomized_cost;
-					left_child_data[total] = sub;
-					right_child_data[total] = complement;
+					best_sub = sub;
+					accept_threshold = randomized_cost;
+					pre_reject_cost = cost_domain::is_linear
+					    ? randomized_cost * rand_upper_factor
+					    : randomized_cost + rand_upper_factor;
 				}
-			} else if (total_calculated) {
-				const double accept_threshold = total_best;
-				const double pre_reject_cost =
-				    cost_domain::random_upper_bound(accept_threshold, randomness);
+			} else if (best_sub >= 0) {
 				if (exact_pre_reject(cost_total, pre_reject_cost, this_cost, sub_total_cost,
 				                     complement_total_cost)) {
 					continue;
@@ -500,25 +499,30 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 				const double randomized_cost =
 				    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
 				if (randomized_cost < accept_threshold) {
-					total_best = randomized_cost;
-					cost_total_data[total] = randomized_cost;
-					left_child_data[total] = sub;
-					right_child_data[total] = complement;
+					best_sub = sub;
+					accept_threshold = randomized_cost;
+					pre_reject_cost = cost_domain::is_linear
+					    ? randomized_cost * rand_upper_factor
+					    : randomized_cost + rand_upper_factor;
 				}
 			} else {
 				cost_total = cost_domain::combine_cost(this_cost, sub_total_cost,
-				                                                       complement_total_cost);
+				                                       complement_total_cost);
 				const double randomized_cost =
 				    exact_randomized_total(cost_total, exact_random_draw(R, random_scale));
-				total_calculated = true;
-				total_best = randomized_cost;
-				cost_total_data[total] = randomized_cost;
-				left_child_data[total] = sub;
-				right_child_data[total] = complement;
+				best_sub = sub;
+				accept_threshold = randomized_cost;
+				pre_reject_cost = cost_domain::is_linear
+				    ? randomized_cost * rand_upper_factor
+				    : randomized_cost + rand_upper_factor;
 			}
 		}
-		if (total_calculated)
+		if (best_sub >= 0) {
+			cost_total_data[total] = accept_threshold;
+			left_child_data[total] = best_sub;
+			right_child_data[total] = total ^ best_sub;
 			calculated_data[total] = true;
+		}
 	}
 }
 

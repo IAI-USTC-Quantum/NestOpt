@@ -41,14 +41,21 @@ struct LocalOptimizer : CountedOptimizer {
 		bool accepted = false;
 		clock.report(callbacks, {OptimizerEvent::start, 0, 0}, agent, identifier, true);
 		const auto target = std::min(size, agent.view()->leaves->size());
-		while (target > 2 && !stop.reached(steps_run, timer)) {
+		const bool has_callbacks = callbacks.output || callbacks.save;
+		const std::size_t clock_interval = target <= 8 ? 64 : target <= 11 ? 16 : 1;
+		const auto reached_stop = [&] {
+			if (stop.max_steps && steps_run >= *stop.max_steps)
+				return true;
+			return timer.budget() && (steps_run % clock_interval == 0) && timer.expired();
+		};
+		while (target > 2 && !reached_stop()) {
 			if (agent.available_nodes(target).empty())
 				break;
 			auto [window, cost] = agent.choose_sub_window(chooser, expander, target, rand);
 			accepted = agent.optimize(window, exact, cost, rand);
 			solved_windows += accepted;
 			++steps_run;
-			if (!stop.reached(steps_run, timer))
+			if (has_callbacks && !reached_stop())
 				clock.report(callbacks, {OptimizerEvent::update, steps_run, solved_windows, accepted}, agent, identifier);
 		}
 		agent.finish_connected_output();

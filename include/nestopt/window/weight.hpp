@@ -41,18 +41,17 @@ void reduce_weight(const std::vector<TreeType*>& groups, std::vector<double>& re
 			edge_tag[edge_id] = i;
 	}
 
-	for (int i = 0; i < g_size; ++i) {
+	for (int i = 0; i < g_size; ++i)
+		red_weight_data[g_size * i + i] = groups[i]->val.this_weight;
+
+	for (int i = 0; i + 1 < g_size; ++i) {
 		auto* row = red_weight_data + g_size * i;
 		const auto& flat_inds = groups[i]->val.flat_inds;
-		double weight = cost_domain::weight_identity();
 		for (const int edge_id : flat_inds) {
-			const double this_weight = edge_weight[edge_id];
 			const int tag = edge_tag[edge_id];
-			cost_domain::accumulate_weight(weight, this_weight);
 			if (i < tag)
-				cost_domain::accumulate_weight(row[tag], this_weight);
+				cost_domain::accumulate_weight(row[tag], edge_weight[edge_id]);
 		}
-		row[i] = weight;
 	}
 }
 

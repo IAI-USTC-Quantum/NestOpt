@@ -2,6 +2,7 @@
 #define NESTOPT_REFERENCE_OPTIMIZER_ANNEALING_HPP
 
 #include "nestopt/kernels/rotation3.hpp"
+#include "nestopt/kernels/sa_bitset.hpp"
 #include "nestopt/reference_optimizer/control.hpp"
 
 #include <limits>
@@ -110,55 +111,105 @@ struct AnnealingOptimizer : CountedOptimizer {
 		const bool has_callbacks = callbacks.output || callbacks.save;
 		const bool timed_callbacks = (callbacks.output && callbacks.output_interval_s > 0.) ||
 		    (callbacks.save && callbacks.save_interval_s > 0.);
+		BitsetSAState bitset;
+		const bool use_bitset = !squeeze && !candidates.empty() && bitset.init(window, schedule.connected);
 		const auto loop_start = time_rotation_loop ? TIMER::BudgetTimer::Clock::now() : TIMER::BudgetTimer::TimePoint{};
-		while (!stopped()) {
-			last_temperature = temperature;
-			++result.stats.attempted;
-			Rotation3Result update;
-			if (!candidates.empty()) {
+		if (use_bitset) {
+			const auto& bs_candidates = bitset.candidates();
+			const bool is_local = schedule.energy == RotationEnergy::local;
+			while (!stopped()) {
+				last_temperature = temperature;
+				++result.stats.attempted;
 				const double u = uniform(rand);
-				const double allowance = temperature == 0. ? 0. :
-				    u == 0. ? std::numeric_limits<double>::max() : -temperature * std::log(u);
-				auto* lower = candidates[choose(rand)];
+				const int lower_id = bs_candidates[choose(rand)];
 				const bool exchange_left = side(rand);
-				if (squeeze)
-					update = attempt_squeeze_rotation(lower, exchange_left, window.flat_edges,
-					    schedule.connected, allowance, costs, window.root, *squeeze,
-					    internal_count, width_score, width_scratch);
-				else update = schedule.energy == RotationEnergy::local
-				    ? attempt_rotation3_local(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root)
-				    : attempt_rotation3(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root);
+				const Rotation3Result update = is_local
+				    ? bitset.attempt<RotationEnergy::local>(lower_id, exchange_left, schedule.connected,
+				                                            temperature, u, costs)
+				    : bitset.attempt<RotationEnergy::global>(lower_id, exchange_left, schedule.connected,
+				                                             temperature, u, costs);
+				result.stats.proposed += update.proposed;
+				result.stats.accepted += update.accepted;
+				result.stats.uphill_accepted += update.accepted && update.uphill;
+				if (track_best && update.accepted && bitset.root_cost() < result.best_cost) {
+					bitset.sync_to_tree(window.flat_edges);
+					best_ = agent.back_up();
+					result.best_cost = window.root->val.contraction_cost;
+					result.best_step = result.stats.attempted;
+					result.time_to_best_s = timer.elapsed();
+				}
+				if (has_callbacks) {
+					const bool poll_time = result.stats.attempted % clock_interval == 0;
+					const bool output = callbacks.output && (output_interval_steps ?
+					    result.stats.attempted % output_interval_steps == 0 : callbacks.output_interval_s <= 0. || poll_time);
+					const bool save = callbacks.save && (save_interval_steps ?
+					    result.stats.attempted % save_interval_steps == 0 : callbacks.save_interval_s <= 0. || poll_time);
+					if (output || save || (timed_callbacks && poll_time)) {
+						bitset.sync_to_tree(window.flat_edges);
+						clock.report_lazy(callbacks, [&]() -> const AnnealingProgress& {
+							const double current = window.root->val.contraction_cost;
+							progress = {{result.stats.attempted, temperature, update.proposed, update.accepted, current},
+							            result.best_cost};
+							result.final_cost = current;
+							return progress;
+						}, agent, identifier, false, save, repair, output, timed_callbacks && poll_time);
+					}
+				}
+				temperature = std::max(schedule.final_temperature, temperature * schedule.cooling_factor);
+				if (temperature <= schedule.final_temperature * (1. + 1e-12))
+					temperature = schedule.final_temperature;
 			}
-			result.stats.proposed += update.proposed;
-			result.stats.accepted += update.accepted;
-			result.stats.uphill_accepted += update.accepted && update.uphill;
-			if (track_best && update.accepted && (squeeze ? width_score < best_width_score :
-			        window.root->val.contraction_cost < result.best_cost)) {
-				best_ = agent.back_up();
-				best_width_score = width_score;
-				result.best_cost = window.root->val.contraction_cost;
-				result.best_step = result.stats.attempted;
-				result.time_to_best_s = timer.elapsed();
+			bitset.sync_to_tree(window.flat_edges);
+		} else {
+			while (!stopped()) {
+				last_temperature = temperature;
+				++result.stats.attempted;
+				Rotation3Result update;
+				if (!candidates.empty()) {
+					const double u = uniform(rand);
+					const double allowance = temperature == 0. ? 0. :
+					    u == 0. ? std::numeric_limits<double>::max() : -temperature * std::log(u);
+					auto* lower = candidates[choose(rand)];
+					const bool exchange_left = side(rand);
+					if (squeeze)
+						update = attempt_squeeze_rotation(lower, exchange_left, window.flat_edges,
+						    schedule.connected, allowance, costs, window.root, *squeeze,
+						    internal_count, width_score, width_scratch);
+					else update = schedule.energy == RotationEnergy::local
+					    ? attempt_rotation3_local(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root)
+					    : attempt_rotation3(lower, exchange_left, window.flat_edges, schedule.connected, allowance, costs, window.root);
+				}
+				result.stats.proposed += update.proposed;
+				result.stats.accepted += update.accepted;
+				result.stats.uphill_accepted += update.accepted && update.uphill;
+				if (track_best && update.accepted && (squeeze ? width_score < best_width_score :
+				        window.root->val.contraction_cost < result.best_cost)) {
+					best_ = agent.back_up();
+					best_width_score = width_score;
+					result.best_cost = window.root->val.contraction_cost;
+					result.best_step = result.stats.attempted;
+					result.time_to_best_s = timer.elapsed();
+				}
+				if (has_callbacks) {
+					const bool poll_time = result.stats.attempted % clock_interval == 0;
+					const bool output = callbacks.output && (output_interval_steps ?
+					    result.stats.attempted % output_interval_steps == 0 : callbacks.output_interval_s <= 0. || poll_time);
+					const bool save = callbacks.save && (save_interval_steps ?
+					    result.stats.attempted % save_interval_steps == 0 : callbacks.save_interval_s <= 0. || poll_time);
+					// Keep timed polling independent of any additional step gate.
+					if (output || save || (timed_callbacks && poll_time))
+						clock.report_lazy(callbacks, [&]() -> const AnnealingProgress& {
+							const double current = window.root->val.contraction_cost;
+							progress = {{result.stats.attempted, temperature, update.proposed, update.accepted, current},
+							            result.best_cost};
+							result.final_cost = current;
+							return progress;
+						}, agent, identifier, false, save, repair, output, timed_callbacks && poll_time);
+				}
+				temperature = std::max(schedule.final_temperature, temperature * schedule.cooling_factor);
+				if (temperature <= schedule.final_temperature * (1. + 1e-12))
+					temperature = schedule.final_temperature;
 			}
-			if (has_callbacks) {
-				const bool poll_time = result.stats.attempted % clock_interval == 0;
-				const bool output = callbacks.output && (output_interval_steps ?
-				    result.stats.attempted % output_interval_steps == 0 : callbacks.output_interval_s <= 0. || poll_time);
-				const bool save = callbacks.save && (save_interval_steps ?
-				    result.stats.attempted % save_interval_steps == 0 : callbacks.save_interval_s <= 0. || poll_time);
-				// Keep timed polling independent of any additional step gate.
-				if (output || save || (timed_callbacks && poll_time))
-					clock.report_lazy(callbacks, [&]() -> const AnnealingProgress& {
-						const double current = window.root->val.contraction_cost;
-						progress = {{result.stats.attempted, temperature, update.proposed, update.accepted, current},
-						            result.best_cost};
-						result.final_cost = current;
-						return progress;
-					}, agent, identifier, false, save, repair, output, timed_callbacks && poll_time);
-			}
-			temperature = std::max(schedule.final_temperature, temperature * schedule.cooling_factor);
-			if (temperature <= schedule.final_temperature * (1. + 1e-12))
-				temperature = schedule.final_temperature;
 		}
 		if (time_rotation_loop)
 			result.rotation_loop_s = std::chrono::duration<double>(TIMER::BudgetTimer::Clock::now() - loop_start).count();

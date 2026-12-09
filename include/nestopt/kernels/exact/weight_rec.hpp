@@ -11,34 +11,57 @@ namespace nestopt {
 inline void precompute_weight_rec_generic(const std::vector<double>& weight, int size,
                                           int comb_size, std::vector<double>& incident_sum,
                                           std::vector<double>& weight_rec) {
+	// Dense packed layout: row i uses 2^(size - 1 - i) contiguous entries at offset
+	// comb_size - (1 << (size - i)). Total size is comb_size - 1 (32 KB for size=12 vs 393 KB).
+	if (static_cast<int>(incident_sum.size()) < comb_size)
+		incident_sum.resize(comb_size);
 	auto* incident_data = incident_sum.data();
 	auto* weight_rec_data = weight_rec.data();
 	const auto* weight_data = weight.data();
 	weight_rec_data[0] = cost_domain::weight_identity();
-	auto* incident_row = incident_data;
-	const auto* weight_row = weight_data;
-	for (int i = 0; i < size; ++i, incident_row += comb_size, weight_row += size) {
-		incident_row[0] = cost_domain::weight_identity();
-		for (int dense_mask = 1; dense_mask < (1 << (size - i - 1)); ++dense_mask) {
-			int j = i + 1 + __builtin_ctz(dense_mask);
-			int rest = (dense_mask & (dense_mask - 1)) << (i + 1);
-			int mask = dense_mask << (i + 1);
-			if constexpr (cost_domain::is_linear)
-				incident_row[mask] = incident_row[rest] * weight_row[j] * weight_row[j];
-			else
-				incident_row[mask] = incident_row[rest] + 2. * weight_row[j];
+	int row_offsets[32];
+	double inv_sq_buf[32];
+	int offset = 0;
+	for (int i = 0; i < size; ++i) {
+		row_offsets[i] = offset;
+		auto* row = incident_data + offset;
+		const auto* weight_row = weight_data + i * size;
+		const int rem = size - i - 1;
+		const int row_len = 1 << rem;
+		row[0] = cost_domain::weight_identity();
+		if constexpr (cost_domain::is_linear) {
+			for (int k = 0; k < rem; ++k) {
+				const double w = weight_row[i + 1 + k];
+				inv_sq_buf[k] = 1. / (w * w);
+			}
+			for (int k = 0; k < rem; ++k) {
+				const int step = 1 << k;
+				const double factor = inv_sq_buf[k];
+				for (int m = 0; m < step; ++m)
+					row[step + m] = row[m] * factor;
+			}
+		} else {
+			for (int k = 0; k < rem; ++k)
+				inv_sq_buf[k] = 2. * weight_row[i + 1 + k];
+			for (int k = 0; k < rem; ++k) {
+				const int step = 1 << k;
+				const double delta = inv_sq_buf[k];
+				for (int m = 0; m < step; ++m)
+					row[step + m] = row[m] + delta;
+			}
 		}
+		offset += row_len;
 	}
 	for (int mask = 1; mask < comb_size; ++mask) {
-		int i = __builtin_ctz(mask);
-		int rest = mask & (mask - 1);
-		const auto* incident_row = incident_data + i * comb_size;
+		const int i = __builtin_ctz(mask);
+		const int rest = mask & (mask - 1);
+		const auto* row = incident_data + row_offsets[i];
 		if constexpr (cost_domain::is_linear)
 			weight_rec_data[mask] =
-			    weight_rec_data[rest] * weight_data[i * (size + 1)] / incident_row[rest];
+			    weight_rec_data[rest] * weight_data[i * (size + 1)] * row[rest >> (i + 1)];
 		else
 			weight_rec_data[mask] =
-			    weight_rec_data[rest] + weight_data[i * (size + 1)] - incident_row[rest];
+			    weight_rec_data[rest] + weight_data[i * (size + 1)] - row[rest >> (i + 1)];
 	}
 }
 

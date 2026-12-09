@@ -229,7 +229,12 @@ template <typename LatType = TensorNetwork> class Agent {
 		StateScope scope(*this, State::optimize);
 		auto* parent = view_;
 		check_owner(sub_window);
+#ifdef NDEBUG
+		if (!parent || sub_window.trusted_parent_ != parent)
+			check_boundary(sub_window, parent ? parent->root : component_root());
+#else
 		check_boundary(sub_window, parent ? parent->root : component_root());
+#endif
 #ifndef NDEBUG
 		if (parent)
 			for (auto* leaf : *sub_window.leaves)
@@ -310,7 +315,9 @@ template <typename LatType = TensorNetwork> class Agent {
 		}
 #endif
 		const double cost = expansion.contraction_cost;
-		return {Window(*tree_, std::move(expansion), node, window.connected), cost};
+		Window sub(*tree_, std::move(expansion), node, window.connected);
+		sub.trusted_parent_ = &window;
+		return {std::move(sub), cost};
 	}
 
 	// Builders reuse the current window's node pool through the contraction callback.
