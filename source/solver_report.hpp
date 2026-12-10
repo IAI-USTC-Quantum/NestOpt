@@ -19,11 +19,19 @@ inline void report_solver_run(std::ostream& out, const nestopt::solver::Run& run
 		const auto& stage = run.refinements[i];
 		const auto& r = stage.method;
 		out << "refine_stage=" << i + 1 << " refine=";
-		if (r.outer) out << "NLO(" << r.outer << ',' << (r.inner_sa_steps ? "SA+" : "") << r.local << ')';
-		else out << "LO(" << r.local << ')';
-		if (r.inner_sa_steps)
+		if (r.outer) {
+			out << "NLO(" << r.outer << ',' << (r.inner_sa_steps ? "SA+" : "") << r.local;
+			if (r.gated_local) out << '+' << r.gated_local;
+			out << ')';
+		} else {
+			out << "LO(" << r.local << ')';
+		}
+		if (r.inner_sa_steps) {
 			out << " inner_warmup_steps=" << r.inner_sa_steps << " inner_cooling_steps=" << r.inner_sa_steps
 			    << " inner_lo_steps=" << r.inner_lo_steps;
+			if (r.inner_lo_max_steps) out << " inner_lo_max_steps=" << r.inner_lo_max_steps;
+			if (r.gated_local) out << " gated_lo_max_steps=" << r.gated_lo_max_steps;
+		}
 		out << " refine_attempts=" << stage.attempts << " refine_s=" << stage.elapsed_s
 		    << " start_log10_F=" << stage.start_log10_F << " best_log10_F=" << stage.best_log10_F << '\n';
 	}

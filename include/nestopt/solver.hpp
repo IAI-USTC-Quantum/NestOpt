@@ -23,9 +23,16 @@ inline void validate_budget(double seconds) {
 struct Refinement {
 	std::size_t outer = 0, local = 0, inner_sa_steps = 0, inner_lo_steps = 0; // SA steps per phase (warmup and cooling).
 	std::chrono::seconds nlo100_budget{0}; // Before switching to this window size.
+	std::size_t inner_lo_chunk = 0, inner_lo_max_steps = 0;
+	double inner_lo_min_drop = 0.01;
+	std::size_t gated_local = 0, gated_lo_chunk = 0, gated_lo_max_steps = 0;
+	double gated_lo_min_drop = 0.01, gated_lo_ceiling_margin = 1.0;
 };
 
-inline constexpr Refinement nlo100{100, 6, 0, 25000};
+inline constexpr Refinement nlo100{
+    100, 6, 50'000, 2000, std::chrono::seconds{0},
+    2000, 48'000, 0.01
+};
 
 inline Refinement refinement_for(std::size_t n) {
 	using std::chrono::seconds;
@@ -33,12 +40,16 @@ inline Refinement refinement_for(std::size_t n) {
 	if (n < 60) return {0, 16};
 	if (n < 120) return {50, 6, 0, 10000};
 	if (n < 240) return nlo100;
-	const auto large = [](std::size_t outer, std::size_t local, std::size_t lo_steps, seconds lead) {
-		return Refinement{outer, local, 5'000 * outer, lo_steps, lead};
+	const auto large = [](std::size_t outer, seconds lead) {
+		return Refinement{
+		    outer, 6, 5'000 * outer, 8000, lead,
+		    2000, 48'000, 0.01,
+		    8, 1000, 24'000, 0.01, 1.0
+		};
 	};
-	if (n < 360) return large(200, 8, 6000, seconds{0});
-	if (n < 480) return large(300, 10, 4000, seconds{40});
-	return large(400, 12, 2000, seconds{80});
+	if (n < 360) return large(200, seconds{0});
+	if (n < 480) return large(300, seconds{5});
+	return large(400, seconds{10});
 }
 
 struct ScheduledRefinement {
@@ -206,6 +217,17 @@ inline void solve_scope(Agent<>& agent, TreeWindow<>& w, std::default_random_eng
 			cooling.stop = nlo.inner.sa.stop;
 			nlo.inner.lo.size = policy.local;
 			nlo.inner.lo.stop = {policy.inner_lo_steps, {}, stage_end};
+			if (policy.inner_lo_chunk && policy.inner_lo_max_steps) {
+				nlo.inner.converged_lo = ConvergedLocalStage{
+				    policy.local, policy.inner_lo_steps, policy.inner_lo_chunk,
+				    policy.inner_lo_max_steps, policy.inner_lo_min_drop};
+			}
+			if (policy.gated_local && policy.gated_lo_chunk && policy.gated_lo_max_steps) {
+				nlo.inner.gated_lo = GatedLocalStage{
+				    {policy.gated_local, 0, policy.gated_lo_chunk,
+				     policy.gated_lo_max_steps, policy.gated_lo_min_drop},
+				    policy.gated_lo_ceiling_margin};
+			}
 			refine(nlo);
 		}
 		stage.best_log10_F = cost_domain::to_log(incumbent);

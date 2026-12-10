@@ -61,11 +61,14 @@ Otherwise it times 1,000 rotations at (T=1) and continues from that tree. SA-fas
 time cooling to 0.05 and keeping the best of a final 10,000 cold attempts. The full cooling cap is `round(n^3/5)`;
 there is no quarter-length minimum. LO or NLO uses the time left. After full-tree SA, reduced components of
 240–359 tensors go directly to a 200-leaf window. Components of 360–479 or at least 480 tensors first use
-NLO(100,6) for up to 40 or 80 seconds, respectively; if time remains, they continue from the best tree with
-a 300- or 400-leaf window. In each of these large windows of target size `N`, a candidate undergoes
-`5000*N` rotations at `T=1` and another `5000*N` cooling to `T=0.05`. LO starts from the cooling endpoint:
-6,000 LO(8), 4,000 LO(10), or 2,000 LO(12) attempts for `N=200`, `300`, or `400`, respectively.
-Size tiers and the C++ entry point are in
+NLO(100,SA+6) for up to 5 or 10 seconds, respectively; if time remains, they continue from the best tree with
+a 300- or 400-leaf window. In NLO(100,SA+6), each candidate runs 50,000 rotations at `T=1`, 50,000 cooling
+to `T=0.05`, and 2,000 LO(6) attempts followed by 2,000-attempt chunks until the window `log10(F)` drop is below
+`0.01` (capped at 48,000 attempts). In each large window of target size `N = 200`, `300`, or `400`, a candidate
+undergoes `5000*N` rotations at `T=1` and another `5000*N` cooling to `T=0.05`, then 8,000 LO(6) attempts
+followed by 2,000-attempt chunks until `log10(F)` drops by less than `0.01` (capped at 48,000). If the window
+cost is within `+1.0` in `log10(F)` of the outer acceptance ceiling, it then runs LO(8) in 1,000-attempt chunks
+until the drop is below `0.01` (capped at 24,000). Size tiers and the C++ entry point are in
 [solver.hpp](../include/nestopt/solver.hpp). The program reports rotation counts, attempts, time and best cost per refinement stage on stderr;
 without an output path the full contraction order is written to stdout. It does not restart.
 

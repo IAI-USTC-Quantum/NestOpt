@@ -6,6 +6,22 @@
 
 namespace nestopt {
 
+namespace detail {
+inline double acceptance_ceiling_log10(double window_cost, double scope_cost, double accept_randomness) {
+	if (accept_randomness <= 0.)
+		return cost_domain::to_log(window_cost);
+	if constexpr (cost_domain::is_linear) {
+		const double extra = cost_domain::random_upper_bound(scope_cost, accept_randomness) - scope_cost;
+		return cost_domain::to_log(window_cost + std::max(0., extra));
+	} else {
+		const double extra_log = scope_cost + (accept_randomness > 30.
+		    ? accept_randomness
+		    : std::log10(std::expm1(std::log(10.) * accept_randomness)));
+		return cost_domain::combine_cost(window_cost, extra_log);
+	}
+}
+} // namespace detail
+
 struct NestedProgress {
 	OptimizerEvent event;
 	std::size_t step, window, trial;
@@ -55,10 +71,14 @@ struct NestedOptimizer : CountedOptimizer {
 			auto* root = agent.view()->root;
 			const double before = acceptance_cost(root->val.contraction_cost), before_tree = agent.tree_cost();
 			const auto before_width = squeeze ? squeeze->score(*window.internal_nodes) : 0;
+			const std::optional<double> ceiling_log10 =
+			    (squeeze || transfer.enabled()) ? std::nullopt
+			                                    : std::optional<double>(detail::acceptance_ceiling_log10(
+			                                          window_cost, before, accept_randomness));
 			for (std::size_t trial = 1; trial <= trial_count && !stop.reached(steps_run, timer); ++trial) {
 				if (trial == 1)
 					++windows_run;
-				Candidate candidate{*this};
+				Candidate candidate{*this, ceiling_log10};
 				agent.optimize(window, candidate, window_cost, rand);
 				agent.fix_ancestors(window);
 				const double proposed = acceptance_cost(root->val.contraction_cost), proposed_tree = agent.tree_cost();
@@ -88,12 +108,18 @@ struct NestedOptimizer : CountedOptimizer {
   private:
 	struct Candidate : CountedOptimizer {
 		NestedOptimizer& owner;
-		explicit Candidate(NestedOptimizer& optimizer) : owner(optimizer) {}
+		std::optional<double> acceptance_ceiling_log10;
+		Candidate(NestedOptimizer& optimizer, std::optional<double> ceiling_log10)
+		    : owner(optimizer), acceptance_ceiling_log10(ceiling_log10) {}
 		bool run(Agent<LatType>& agent, double, std::default_random_engine& rand) {
 			agent.rebuild_window(owner.builder, rand);
 			if constexpr (requires { owner.inner.identifier = owner.identifier; })
 				owner.inner.identifier = owner.identifier;
+			if constexpr (requires { owner.inner.set_acceptance_ceiling(acceptance_ceiling_log10); })
+				owner.inner.set_acceptance_ceiling(acceptance_ceiling_log10);
 			agent.optimize(*agent.view(), owner.inner, agent.window_cost(), rand);
+			if constexpr (requires { owner.inner.set_acceptance_ceiling(std::nullopt); })
+				owner.inner.set_acceptance_ceiling(std::nullopt);
 			agent.fix_cost();
 			return true;
 		}

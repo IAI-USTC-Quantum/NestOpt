@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(nestopt VERSION 1.1 LANGUAGES CXX)
+project(nestopt VERSION 1.2 LANGUAGES CXX)
 
 set(NESTOPT_UTILITIES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/utilities"
 	CACHE PATH "Path to utilities (defaults to the bundled copy)")

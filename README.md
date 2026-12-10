@@ -1,6 +1,6 @@
 # NestOpt
 
-[![Version v1.1](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.1) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks)
+[![Version v1.2](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.2) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -68,12 +68,12 @@ NestOpt first absorbs eligible neighboring tensors. The number of tensors left d
 | n < 20 | Exact tree search |
 | 20 ≤ n < 60 | Greedy → SA-fast → LO(16) |
 | 60 ≤ n < 120 | Greedy → SA-fast → NLO(50,6) |
-| 120 ≤ n < 240 | Greedy → SA-fast → NLO(100,6) |
-| 240 ≤ n < 360 | Greedy → SA-fast → NLO(200,SA+8) |
-| 360 ≤ n < 480 | Greedy → SA-fast → NLO(100,6) → NLO(300,SA+10) |
-| n ≥ 480 | Greedy → SA-fast → NLO(100,6) → NLO(400,SA+12) |
+| 120 ≤ n < 240 | Greedy → SA-fast → NLO(100,SA+6) |
+| 240 ≤ n < 360 | Greedy → SA-fast → NLO(200,SA+6+8) |
+| 360 ≤ n < 480 | Greedy → SA-fast → NLO(100,SA+6) → NLO(300,SA+6+8) |
+| n ≥ 480 | Greedy → SA-fast → NLO(100,SA+6) → NLO(400,SA+6+8) |
 
-Greedy is the randomized initial-tree builder. SA-fast is simulated annealing with fast cooling; LO and NLO are local and nested local optimization. For example, NLO(200,SA+8) rebuilds a window of up to 200 tensors and refines it with SA followed by LO(8). Later stages run only if time remains.
+Greedy is the randomized initial-tree builder. SA-fast is simulated annealing with fast cooling; LO and NLO are local and nested local optimization. For example, NLO(200,SA+6+8) rebuilds a window of up to 200 tensors and refines it with SA followed by converged LO(6) and ceiling-gated LO(8). Later stages run only if time remains.
 
 ## Documentation
 
