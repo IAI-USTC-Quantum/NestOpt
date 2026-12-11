@@ -14,9 +14,9 @@ NLO 整体接受或拒绝候选树，因此一次更新就能替换一棵大子�
 
 我们在四个张量网络上比较求解器的端到端表现。前两个是投影纠缠对态（PEPS）：24 × 24 的方格 PEPS，键维数为 4；10 × 10 × 10 的立方格 PEPS，键维数为 2。后两个来自量子线路：53 比特、16 个周期的 Sycamore 线路，以及 83 比特、32 个周期的祖冲之线路。
 
-在每个网络上，我们给 NestOpt、Cotengra HyperOptimizer（分别测试不加和加 SA 两种设置）和 TNCO 相同的单核搜索时间。每个数据点表示 96 次运行中，返回的缩并树达到该面板上方目标代价的比例。
+在每个网络上，我们给 NestOpt v1.0 和 v1.2、Cotengra HyperOptimizer（不加和加 SA）以及 TNCO 相同的单核搜索预算。每个点表示 96 次运行中，在预算内达到该面板目标代价的比例。20 组网络与预算组合中，NestOpt v1.2 有 19 组的命中次数高于 v1.0；仅在方格 PEPS 的 200 秒预算下两版持平，均为 95/96。
 
-![四种张量网络上各求解器达到目标代价的比例随搜索时间的变化。在每个网络的最长预算下，NestOpt 的成功率最高；在 Sycamore-53 上，TNCO 与它接近。](docs/figures/solver_success_rates.png)
+![四个网络上成功率随单核搜索预算的变化。绿色圆点为 NestOpt v1.0，蓝色加号为 NestOpt v1.2，另外四条曲线为 Cotengra 和 TNCO 的对照结果。](docs/figures/solver_success_rates.png)
 
 ## 快速开始
 

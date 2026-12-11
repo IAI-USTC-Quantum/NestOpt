@@ -14,9 +14,9 @@ By accepting or rejecting the resulting candidate as a whole, NLO can replace a 
 
 We compare the solvers end to end on four tensor networks. The first two are projected entangled-pair states (PEPS): a 24 × 24 square lattice with bond dimension 4 and a 10 × 10 × 10 cubic lattice with bond dimension 2. The other two come from a 53-qubit Sycamore circuit with 16 cycles and an 83-qubit Zuchongzhi circuit with 32 cycles.
 
-On each network, we give NestOpt, Cotengra HyperOptimizer (with and without SA), and TNCO the same search time on one CPU core. Each point shows the percentage of 96 runs that return a tree meeting the contraction-cost target printed above its panel.
+On each network, we give NestOpt v1.0 and v1.2, Cotengra HyperOptimizer (with and without SA), and TNCO the same search budgets on one CPU core. Each point shows the percentage of 96 runs that return a tree meeting the panel's contraction-cost target within budget. NestOpt v1.2 reaches the target more often than v1.0 at 19 of the 20 network-budget combinations; the two versions tie at 95/96 on the square PEPS at 200 s.
 
-![Solver success rates versus search time on square and cubic PEPS, Sycamore-53, and Zuchongzhi-83. NestOpt reaches the target most often at the longest budget on each network; TNCO is close on Sycamore-53.](docs/figures/solver_success_rates.png)
+![Success rate versus single-core search budget on square and cubic PEPS, Sycamore-53, and Zuchongzhi-83. Green circles show NestOpt v1.0, blue plus signs show NestOpt v1.2, and the other four curves show the Cotengra and TNCO baselines.](docs/figures/solver_success_rates.png)
 
 ## Quick Start
 
