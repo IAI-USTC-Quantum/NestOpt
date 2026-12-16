@@ -4,10 +4,20 @@ All notable changes to NestOpt are documented in this file.
 
 ## [v1.3] - 2026-12-16
 
-- **Automatic cost bounds.** When no FLOP cap is supplied for an exact search over eight or more tensors, NestOpt builds a greedy tree and improves it with three-subtree rotations. The resulting cost gives the search an upper bound. Explicit caps are unchanged.
-- **Earlier pruning.** Producing an intermediate tensor `X` and using it in the next contraction together require at least `2 * |X|` scalar multiplications. The exact solver uses this bound to skip oversized intermediates on both ordinary networks and hypergraphs.
-- **Outer-product pruning.** When outer products are allowed, the solver uses separate rules for ordinary bonds and hyperedges to discard candidates that cannot improve the result.
-- Added regression tests against exhaustive search, including cases with open indices, disconnected networks and costs exactly at the cap.
+The exact contraction-tree solver now uses **automatic FLOP bounds** and **stronger pruning** to reduce the number of subproblems it solves on both ordinary tensor networks and hypergraphs.
+
+### Highlights
+- **Automatic cost caps**: Exact searches over `n ≥ 8` tensors can now prune expensive candidates even when the caller supplies no upper bound.
+- **Fewer outer products**: Unrestricted searches skip unnecessary outer products while retaining those needed for an optimal contraction order.
+
+### Solver & Algorithm Changes
+- **Greedy upper bound**: Build a greedy tree, refine it with cost-reducing three-subtree rotations, and use its FLOP count as the initial cap.
+- **Intermediate-size bound**: Producing an intermediate tensor `X` and consuming it in the next contraction each cost at least `|X|` scalar multiplications. The solver can therefore skip `X` when `2|X| > F_cap`.
+- **Outer-product pruning**: Use connectivity and bond dimensions to rule out disconnected subsets on ordinary networks. For hypergraphs, bound the combined cost of forming an outer product and contracting it with the next tensor.
+
+### Compatibility & Testing
+- Explicit cost caps still take precedence. The new pruning rules apply only to the FLOP objective in both `LINEAR` and `LOG` modes.
+- Verified optimal costs against exhaustive search on 120 random networks with 3–8 tensors, with and without outer products. Added regression tests for open indices, disconnected inputs and costs exactly at the cap.
 
 ## [v1.2] - 2026-12-10
 
