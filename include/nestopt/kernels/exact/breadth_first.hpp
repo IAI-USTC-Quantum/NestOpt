@@ -6,12 +6,15 @@
 #include "nestopt/window/weight.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace nestopt {
@@ -35,7 +38,8 @@ inline void build_neighbor_masks(const std::vector<double>& weight, int size, in
 			}
 		}
 	}
-	neighbor_data[3] = neighbor_data[1] | neighbor_data[2];
+	if (comb_size > 2)
+		neighbor_data[3] = neighbor_data[1] | neighbor_data[2];
 	if (comb_size > 4) {
 		neighbor_data[5] = neighbor_data[1] | neighbor_data[4];
 		neighbor_data[6] = neighbor_data[2] | neighbor_data[4];
@@ -91,7 +95,7 @@ inline void build_neighbor_masks(const WindowWeights& weights, int comb_size,
 }
 
 // Test whether the bitmask-induced subgraph is connected using prebuilt masks.
-inline bool check_connected(int total, int* neighbor) {
+inline bool check_connected(int total, const int* neighbor) {
 
 	int connected = total & -total;
 	while (true) {
@@ -200,12 +204,21 @@ struct breadth_first_workspace {
 	std::vector<int> left_child;
 	std::vector<int> right_child;
 	std::vector<int> neighbor;
+	// Only used for FLOP minimization with outer products on a connected input.
+	enum class Pruning { none, binary, hypergraph };
+	Pruning pruning = Pruning::none;
+	int external_mask = 0;
+	std::vector<double> subset_log_sum;
+	double hyper_cap = -1.;
+	double intermediate_weight_limit = std::numeric_limits<double>::max();
 
 	// Resize tables for a problem size and clear only entries used this round.
 	void reset(int size) {
 		comb_size = 1 << size;
 		table_size = size * comb_size;
 		has_hyperedges = false;
+		pruning = Pruning::none;
+		intermediate_weight_limit = std::numeric_limits<double>::max();
 		cost_total_rec.resize(comb_size);
 		weight_rec.resize(comb_size);
 		if (size <= 8)
@@ -232,6 +245,101 @@ struct breadth_first_workspace {
 			return cost_u[total] * cost_v[left] * cost_v[right];
 		else
 			return cost_u[total] + cost_v[left] + cost_v[right];
+	}
+
+	void prepare_outer_products(const std::vector<double>& binary, int size, double cap) {
+		if (!check_connected(comb_size - 1, neighbor.data()))
+			return;
+		if (has_hyperedges) {
+			if (cap < 0.) return;
+			hyper_cap = cost_domain::cost_cap_slack_threshold(cap, 1e-5);
+			pruning = Pruning::hypergraph;
+			return;
+		}
+
+		// Diagonal = tensor size, off-diagonal = shared bond dimension.
+		// Netcon's inequalities assume nontrivial dimensions are at least two.
+		constexpr double min_log = 0.3010299956639812 - 1e-10;
+		constexpr double zero_tol = 1e-10;
+		external_mask = 0;
+		subset_log_sum.resize(comb_size);
+		subset_log_sum[0] = 0.;
+		for (int i = 0; i < size; ++i) {
+			const double volume = cost_domain::weight_score_to_log(binary[i * size + i]);
+			double output = volume;
+			for (int j = 0; j < size; ++j) {
+				if (i == j) continue;
+				const double edge = cost_domain::weight_score_to_log(
+				    binary[std::min(i, j) * size + std::max(i, j)]);
+				if (edge != 0. && edge < min_log) return;
+				output -= edge;
+			}
+			if (std::abs(output) > zero_tol && output < min_log) return;
+			if (output >= min_log) external_mask |= 1 << i;
+			// Queries use either internal vertices only (volume) or external
+			// vertices only (their output legs), so one sum table suffices.
+			const double value = output >= min_log ? output : volume;
+			const int bit = 1 << i;
+			if (bit >= 4096) detail::check_exact_deadline(deadline);
+			for (int rest = 0; rest < bit; ++rest)
+				subset_log_sum[bit + rest] = subset_log_sum[rest] + value;
+		}
+		pruning = Pruning::binary;
+	}
+
+	// Producing X and using it in its parent each cost at least |X| FLOPs.
+	// Both updates can discount the stored cost, on top of the usual cap slack.
+	void set_intermediate_limit(int size, double cap, double randomness) {
+		const double limit = cost_domain::cost_cap_slack_threshold(cap, (size + 2) * randomness + 1e-5);
+		// weight_rec stores sqrt(|X|) in linear mode and log10(|X|) otherwise.
+		if constexpr (cost_domain::is_linear)
+			intermediate_weight_limit = std::sqrt(0.5 * limit);
+		else
+			intermediate_weight_limit = limit - std::log10(2.);
+	}
+
+	bool exceeds_intermediate_limit(int s) const {
+		return weight_rec[s] > intermediate_weight_limit && s != comb_size - 1;
+	}
+
+	bool allow_subset(int s) const {
+		if (pruning != Pruning::binary || check_connected(s, neighbor.data())) return true;
+		if ((s & external_mask) || !check_connected((comb_size - 1) ^ s, neighbor.data()))
+			return false;
+		const int adjacent = neighbor[s] & ~s;
+		if (std::has_single_bit(static_cast<unsigned>(adjacent))) return true;
+
+		// Pfeifer et al., Fig. 5(c): a composite absorber needs a second
+		// input entirely outside the closed neighborhood of s. Count each
+		// bond incident to that region once to bound this input's size.
+		const int remote = (comb_size - 1) & ~(neighbor[s] | external_mask);
+		if (!remote) return false;
+		const double upper = 0.5 * (subset_log_sum[remote] +
+		                            cost_domain::weight_score_to_log(weight_rec[remote]));
+		const double required = std::max(cost_domain::weight_score_to_log(weight_rec[s]),
+		                                 subset_log_sum[adjacent & external_mask]);
+		return upper > required;
+	}
+
+	// X = A x B costs |X|. If C contributes c new assignments, the following
+	// merge costs |X|c. Let p(A) count assignments of A's private outputs.
+	// BC then A costs at most |X|c/p(A) + |X|c, so c >= p(A) is necessary,
+	// and symmetrically c >= p(B). Shared output hyperedges need not be summed.
+	bool allow_hyper_outer(int s, int a, int b) const {
+		const int full = comb_size - 1;
+		if (pruning != Pruning::hypergraph || (neighbor[a] & b) || s == full)
+			return true;
+
+		// p(A) = f(A, complement) / |complement|, with u(S)v(S) = |S|.
+		const auto private_size = [&](int x) {
+			if constexpr (cost_domain::is_linear)
+				return cost_u[full] * (cost_v[x] / cost_u[full ^ x]);
+			else
+				return cost_u[full] + cost_v[x] - cost_u[full ^ x];
+		};
+		double next = std::max(private_size(a), private_size(b));
+		cost_domain::accumulate_cost_edge(next, weight_rec[s]);
+		return cost_domain::combine_cost(hyper_flop(s, a, b), next) <= hyper_cap;
 	}
 };
 
@@ -359,14 +467,20 @@ void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
 		for (int j = i + 1; j < size; ++j) {
 			const int right = 1 << j;
 			const int pair = left | right;
+			if (HasCostCap && workspace.exceeds_intermediate_limit(pair)) continue;
 			if constexpr (Connected) {
 				if ((neighbor_data[left] & right) == 0)
 					continue;
+			} else if (!workspace.allow_subset(pair)) {
+				continue;
 			}
 			const double pair_cost = merge_cost(pair, left, right);
 			if constexpr (HasCostCap) {
 				if (pair_cost >= initial_reject_cost)
 					continue;
+			}
+			if constexpr (!Connected) {
+				if (!workspace.allow_hyper_outer(pair, left, right)) continue;
 			}
 			cost_total_data[pair] = pair_cost;
 			left_child_data[pair] = left;
@@ -382,6 +496,11 @@ void run_breadth_first_pair_triple(int size, double cost_cap, double randomness,
 				sub = add_mask & -add_mask;
 				add_mask ^= sub;
 				total = pair | sub;
+				if (HasCostCap && workspace.exceeds_intermediate_limit(total)) continue;
+				if constexpr (!Connected) {
+					if (!workspace.allow_subset(total) || !workspace.allow_hyper_outer(total, pair, sub))
+						continue;
+				}
 				this_cost = merge_cost(total, sub, pair);
 				const bool total_calculated = calculated_data[total];
 				const double total_best = total_calculated
@@ -458,10 +577,13 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 		if (workspace.deadline && (++polled % 128 == 0))
 			detail::check_exact_deadline(workspace.deadline);
 		total = cached_total;
+		if (HasCostCap && workspace.exceeds_intermediate_limit(total)) continue;
 		if constexpr (Connected) {
 			if (!check_connected(total, neighbor)) {
 				continue;
 			}
+		} else if (!workspace.allow_subset(total)) {
+			continue;
 		}
 		int best_sub = -1;
 		double accept_threshold = soft_cost_cap;
@@ -518,6 +640,9 @@ void run_breadth_first_cached_split_kernel(int size, double cost_cap, double ran
 			}
 		}
 		if (best_sub >= 0) {
+			if constexpr (!Connected) {
+				if (!workspace.allow_hyper_outer(total, best_sub, total ^ best_sub)) continue;
+			}
 			cost_total_data[total] = accept_threshold;
 			left_child_data[total] = best_sub;
 			right_child_data[total] = total ^ best_sub;
@@ -551,11 +676,18 @@ void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double
 		while (total < comb_size) {
 			if (workspace.deadline && (++polled % 128 == 0 || s + 3 >= size))
 				detail::check_exact_deadline(workspace.deadline);
+			if (HasCostCap && workspace.exceeds_intermediate_limit(total)) {
+				next_same_popcount_mask(total);
+				continue;
+			}
 			if constexpr (Connected) {
 				if (!check_connected(total, neighbor_data)) {
 					next_same_popcount_mask(total);
 					continue;
 				}
+			} else if (!workspace.allow_subset(total)) {
+				next_same_popcount_mask(total);
+				continue;
 			}
 			bool total_calculated = false;
 			double total_best = cost_domain::additive_zero();
@@ -630,6 +762,11 @@ void run_breadth_first_on_the_fly_split_kernel(int size, double cost_cap, double
 					}
 				}
 			}
+			if constexpr (!Connected) {
+				if (total_calculated)
+					total_calculated = workspace.allow_hyper_outer(
+					    total, left_child_data[total], right_child_data[total]);
+			}
 			if (total_calculated)
 				calculated_data[total] = true;
 
@@ -651,89 +788,156 @@ void run_breadth_first_dispatch(int size, double cost_cap, double randomness,
 		                                                                 R, workspace, merge_cost);
 }
 
-template <bool HasCostCap, bool Connected, typename MergeCost>
-void run_breadth_first_inner(const std::vector<double>& weight, int size, double cost_cap,
-                             double randomness, std::default_random_engine& R,
-                             breadth_first_workspace& workspace, const MergeCost& merge_cost) {
-	workspace.reset(size);
-	precompute_weight_rec(weight, size, workspace.comb_size, workspace.incident_sum,
-	                      workspace.weight_rec);
-	if constexpr (Connected)
-		build_neighbor_masks(weight, size, workspace.comb_size, workspace.neighbor);
-	const auto* w = workspace.weight_rec.data();
-	auto mask_cost = [w, &merge_cost](int total, int left, int right) {
-		return merge_cost(w[total], w[left], w[right]);
-	};
-	run_breadth_first_dispatch<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace, mask_cost);
-}
-
-// Keep the FLOP-only merge arithmetic branch-free when no transfer objective is used.
 inline constexpr auto exact_flop_cost = [](double out, double left, double right) {
 	return cost_domain::contraction_cost_from_weights(out, left, right);
 };
+
+template <class Cost>
+inline constexpr bool is_exact_flop_cost =
+    std::is_same_v<std::remove_cvref_t<Cost>, std::remove_cvref_t<decltype(exact_flop_cost)>>;
+
+namespace detail {
+
+// The temporary tree uses the same subset masks and merge costs as the DP.
+// Neither its choices nor its rotations consume the caller's random stream.
+template <typename MaskMergeCost>
+double greedy_flop_cap(int size, bool connected, const breadth_first_workspace& workspace,
+                       const MaskMergeCost& merge_cost) {
+	struct Node {
+		int mask, left, right, parent;
+		double cost;
+	};
+	constexpr int capacity = std::numeric_limits<int>::digits;
+	std::array<Node, 2 * capacity - 1> nodes;
+	std::array<int, capacity> active;
+	const auto& neighbor = workspace.neighbor;
+	for (int i = 0; i < size; ++i) {
+		active[i] = i;
+		nodes[i].mask = 1 << i;
+	}
+
+	// Prefer adjacent pairs until only whole disconnected components remain.
+	for (int count = size; count > 1; --count) {
+		int left = -1, right = -1;
+		double best = 0.;
+		auto select = [&](bool adjacent_only) {
+			for (int i = 0; i < count; ++i) {
+				const int a = nodes[active[i]].mask;
+				for (int j = i + 1; j < count; ++j) {
+					const int b = nodes[active[j]].mask;
+					if (adjacent_only && !(neighbor[a] & b)) continue;
+					const double cost = merge_cost(a | b, a, b);
+					if (left < 0 || cost < best) {
+						left = i;
+						right = j;
+						best = cost;
+					}
+				}
+			}
+		};
+		select(true);
+		if (left < 0) {
+			if (connected) return -1.;
+			select(false);
+		}
+		const int a = active[left], b = active[right], p = 2 * size - count;
+		nodes[p] = {nodes[a].mask | nodes[b].mask, a, b, -1, best};
+		nodes[a].parent = nodes[b].parent = p;
+		active[left] = p;
+		active[right] = active[count - 1];
+	}
+
+	// For ((A,B),C), compare ((A,C),B) and ((B,C),A). The upper mask
+	// stays fixed, so only the two local merge costs need updating.
+	const int root = 2 * size - 2;
+	bool changed;
+	do {
+		check_exact_deadline(workspace.deadline);
+		changed = false;
+		for (int i = size; i < root; ++i) {
+			auto& lower = nodes[i];
+			auto& upper = nodes[lower.parent];
+			int& sibling = upper.left == i ? upper.right : upper.left;
+			const int c = nodes[sibling].mask;
+			double best = cost_domain::combine_cost(lower.cost, upper.cost);
+			int* exchange = nullptr;
+			double new_lower = 0., new_upper = 0.;
+			auto consider = [&](int keep, int& other) {
+				const int a = nodes[keep].mask, b = nodes[other].mask;
+				if (connected && (!(neighbor[a] & c) || !(neighbor[a | c] & b))) return;
+				const double first = merge_cost(a | c, a, c);
+				const double second = merge_cost(upper.mask, a | c, b);
+				const double total = cost_domain::combine_cost(first, second);
+				if (cost_domain::cost_strict_less(total, best)) {
+					best = total;
+					exchange = &other;
+					new_lower = first;
+					new_upper = second;
+				}
+			};
+			consider(lower.left, lower.right);
+			consider(lower.right, lower.left);
+			if (!exchange) continue;
+			std::swap(*exchange, sibling);
+			nodes[*exchange].parent = i;
+			nodes[sibling].parent = lower.parent;
+			lower.mask = nodes[lower.left].mask | nodes[lower.right].mask;
+			lower.cost = new_lower;
+			upper.cost = new_upper;
+			changed = true;
+		}
+	} while (changed);
+
+	double cap = cost_domain::additive_zero();
+	for (int i = size; i <= root; ++i)
+		cap = cost_domain::combine_cost(cap, nodes[i].cost);
+	return cap;
+}
+
+inline constexpr int greedy_cap_min_size = 8;
+
+template <bool FlopsOnly, typename MaskMergeCost>
+void solve_prepared(const std::vector<double>& binary, int size, bool connected, double cap,
+                    double randomness, std::default_random_engine& rng,
+                    breadth_first_workspace& workspace, const MaskMergeCost& merge_cost) {
+	if constexpr (FlopsOnly) {
+		if (cap < 0. && size >= greedy_cap_min_size)
+			cap = greedy_flop_cap(size, connected, workspace, merge_cost);
+		if (cap >= 0.) workspace.set_intermediate_limit(size, cap, randomness);
+		if (!connected && (!workspace.has_hyperedges || (cap >= 0. && randomness == 0.)))
+			workspace.prepare_outer_products(binary, size, cap);
+	}
+
+	if (cap >= 0.) {
+		if (connected)
+			run_breadth_first_dispatch<true, true>(size, cap, randomness, rng, workspace, merge_cost);
+		else
+			run_breadth_first_dispatch<true, false>(size, cap, randomness, rng, workspace, merge_cost);
+	} else {
+		if (connected)
+			run_breadth_first_dispatch<false, true>(size, cap, randomness, rng, workspace, merge_cost);
+		else
+			run_breadth_first_dispatch<false, false>(size, cap, randomness, rng, workspace, merge_cost);
+	}
+}
+
+} // namespace detail
 
 template <typename MergeCost = decltype(exact_flop_cost)>
 inline void run_breadth_first(const std::vector<double>& weight, int size, bool connected,
                               double cost_cap, double randomness, std::default_random_engine& R,
                               breadth_first_workspace& workspace, const MergeCost& merge_cost = exact_flop_cost) {
-	if (cost_cap >= 0.) {
-		if (connected)
-			run_breadth_first_inner<true, true>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
-		else
-			run_breadth_first_inner<true, false>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
-	} else {
-		if (connected)
-			run_breadth_first_inner<false, true>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
-		else
-			run_breadth_first_inner<false, false>(weight, size, cost_cap, randomness, R, workspace, merge_cost);
-	}
-}
-
-template <bool HasCostCap, bool Connected, typename TransferCost>
-void run_breadth_first_window_inner(const WindowWeights& weights, double cost_cap,
-                                    double randomness, std::default_random_engine& R,
-                                    breadth_first_workspace& workspace, const TransferCost& transfer) {
-	const int size = weights.size;
 	workspace.reset(size);
-	precompute_hyperedge_tables(weights, workspace);
-	if constexpr (Connected)
-		build_neighbor_masks(weights, workspace.comb_size, workspace.neighbor);
-	if (!workspace.has_hyperedges) {
-		const auto* w = workspace.weight_rec.data();
-		if constexpr (std::is_same_v<std::remove_cvref_t<TransferCost>,
-		                             std::remove_cvref_t<decltype(exact_flop_cost)>>) {
-			auto mask_cost = [w](int total, int left, int right) {
-				return cost_domain::contraction_cost_from_weights(w[total], w[left], w[right]);
-			};
-			run_breadth_first_dispatch<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace, mask_cost);
-		} else {
-			auto mask_cost = [w, &transfer](int total, int left, int right) {
-				return transfer(w[total], w[left], w[right]);
-			};
-			run_breadth_first_dispatch<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace, mask_cost);
-		}
-	} else {
-		const auto* u = workspace.cost_u.data();
-		const auto* v = workspace.cost_v.data();
-		if constexpr (std::is_same_v<std::remove_cvref_t<TransferCost>,
-		                             std::remove_cvref_t<decltype(exact_flop_cost)>>) {
-			auto mask_cost = [u, v](int total, int left, int right) {
-				if constexpr (cost_domain::is_linear)
-					return u[total] * v[left] * v[right];
-				else
-					return u[total] + v[left] + v[right];
-			};
-			run_breadth_first_dispatch<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace, mask_cost);
-		} else {
-			const auto* w = workspace.weight_rec.data();
-			auto mask_cost = [u, v, w, &transfer](int total, int left, int right) {
-				const double flops = cost_domain::is_linear ? (u[total] * v[left] * v[right])
-				                                            : (u[total] + v[left] + v[right]);
-				return transfer.combine(flops, transfer.transfer(w[total], w[left], w[right]));
-			};
-			run_breadth_first_dispatch<HasCostCap, Connected>(size, cost_cap, randomness, R, workspace, mask_cost);
-		}
-	}
+	precompute_weight_rec(weight, size, workspace.comb_size, workspace.incident_sum,
+	                      workspace.weight_rec);
+	if (connected || is_exact_flop_cost<MergeCost>)
+		build_neighbor_masks(weight, size, workspace.comb_size, workspace.neighbor);
+	const auto* w = workspace.weight_rec.data();
+	auto mask_cost = [w, &merge_cost](int total, int left, int right) {
+		return merge_cost(w[total], w[left], w[right]);
+	};
+	detail::solve_prepared<is_exact_flop_cost<MergeCost>>(weight, size, connected, cost_cap,
+	                                                     randomness, R, workspace, mask_cost);
 }
 
 template <typename TransferCost = decltype(exact_flop_cost)>
@@ -741,17 +945,28 @@ inline void run_breadth_first(const WindowWeights& weights, bool connected,
                               double cost_cap, double randomness, std::default_random_engine& R,
                               breadth_first_workspace& workspace,
                               const TransferCost& transfer = exact_flop_cost) {
-	if (cost_cap >= 0.) {
-		if (connected)
-			run_breadth_first_window_inner<true, true>(weights, cost_cap, randomness, R, workspace, transfer);
-		else
-			run_breadth_first_window_inner<true, false>(weights, cost_cap, randomness, R, workspace, transfer);
-	} else {
-		if (connected)
-			run_breadth_first_window_inner<false, true>(weights, cost_cap, randomness, R, workspace, transfer);
-		else
-			run_breadth_first_window_inner<false, false>(weights, cost_cap, randomness, R, workspace, transfer);
+	const int size = weights.size;
+	if (!weights.has_hyperedges()) {
+		run_breadth_first(weights.binary, size, connected, cost_cap, randomness, R, workspace, transfer);
+		return;
 	}
+	workspace.reset(size);
+	precompute_hyperedge_tables(weights, workspace);
+	constexpr bool flops_only = is_exact_flop_cost<TransferCost>;
+	const bool need_greedy = cost_cap < 0. && size >= detail::greedy_cap_min_size;
+	if (connected || (flops_only && (need_greedy || (cost_cap >= 0. && randomness == 0.))))
+		build_neighbor_masks(weights, workspace.comb_size, workspace.neighbor);
+	auto mask_cost = [&](int total, int left, int right) {
+		const double flops = workspace.hyper_flop(total, left, right);
+		if constexpr (flops_only) {
+			return flops;
+		} else {
+			const auto& w = workspace.weight_rec;
+			return transfer.combine(flops, transfer.transfer(w[total], w[left], w[right]));
+		}
+	};
+	detail::solve_prepared<flops_only>(weights.binary, size, connected, cost_cap, randomness,
+	                                   R, workspace, mask_cost);
 }
 
 // Emit the search tree as postorder merge records instead of allocating tree nodes.

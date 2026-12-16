@@ -261,6 +261,175 @@ BruteForceResult brute_force_optimal(const ct::TensorNetwork& net, bool connecte
 	return {ok[full], dp_flops[full], dp_transfer[full], dp_squeeze[full]};
 }
 
+void test_intermediate_limit() {
+	ct::breadth_first_workspace dp;
+	std::default_random_engine rng(127);
+	const auto cost = [](double f) { return ct::cost_domain::cost_from_log(std::log10(f)); };
+	// All inputs share an output index of dimension 8. Each merge costs 8.
+	for (bool connected : {false, true}) {
+		ct::WindowWeights weights;
+		weights.size = 3;
+		weights.binary.assign(9, ct::cost_domain::weight_identity());
+		weights.hyperedges.push_back({7, ct::cost_domain::weight_from_log(std::log10(8.)), true});
+		ct::run_breadth_first(weights, connected, cost(15.), 0., rng, dp);
+		require(!dp.calculated[3] && !dp.calculated[7], "over-limit pair was not pruned");
+		ct::run_breadth_first(weights, connected, cost(16.), 0., rng, dp);
+		require(dp.calculated[3] && dp.calculated[7], "lost a pair at the exact cap");
+		ct::run_breadth_first(weights, connected, cost(15.), 0.01, rng, dp);
+		require(dp.calculated[7], "ignored the randomized cap slack");
+		ct::run_breadth_first(weights, connected, -1., 0., rng, dp);
+		require(dp.calculated[7], "reused a cap in an uncapped solve");
+
+		// The final output itself is only produced, never used as an input.
+		weights.size = 2;
+		weights.binary.resize(4);
+		weights.hyperedges.front().mask = 3;
+		ct::run_breadth_first(weights, connected, cost(8.), 0., rng, dp);
+		require(dp.calculated[3], "applied the intermediate bound to the final output");
+	}
+}
+
+void test_greedy_cap() {
+	ct::breadth_first_workspace dp;
+	std::default_random_engine rng(341);
+	const auto weight = [](double d) { return ct::cost_domain::weight_from_log(std::log10(d)); };
+	const auto cost = [](double f) { return ct::cost_domain::cost_from_log(std::log10(f)); };
+	const auto uncapped = std::numeric_limits<double>::max();
+
+	// Seven vectors attached to a center with a large output. Greedy must
+	// start at the center, but a rotation can join two vectors instead.
+	ct::WindowWeights star;
+	star.size = 8;
+	star.binary.assign(64, ct::cost_domain::weight_identity());
+	for (int i = 0; i < 7; ++i)
+		star.binary[i * 8 + i] = star.binary[i * 8 + 7] = weight(2.);
+	star.binary[63] = weight(128. * 128.);
+	ct::run_breadth_first(star.binary, 8, true, -1., 0., rng, dp);
+	require(dp.calculated.back(), "connected greedy cap lost the center-first tree");
+	near_cost(dp.cost_total_rec.back(), cost(128. * 254.));
+	const double connected_limit = dp.intermediate_weight_limit;
+	ct::run_breadth_first(star, false, -1., 0., rng, dp);
+	require(dp.calculated.back() && dp.intermediate_weight_limit < connected_limit,
+	        "free rotations did not improve the connected cap");
+	ct::run_breadth_first(star, false, cost(1.), 0., rng, dp);
+	require(!dp.calculated.back(), "overrode an explicit cap with the greedy tree");
+
+	for (int n : {7, 8}) {
+		ct::WindowWeights w;
+		w.size = n;
+		w.binary.assign(n * n, ct::cost_domain::weight_identity());
+		w.hyperedges.push_back({(1 << n) - 1, weight(8.), true});
+		for (bool connected : {false, true}) {
+			ct::run_breadth_first(w, connected, -1., 0., rng, dp);
+			require(dp.calculated.back(), "automatic hypergraph cap rejected all trees");
+			near_cost(dp.cost_total_rec.back(), cost((n - 1) * 8.));
+			require((dp.intermediate_weight_limit != uncapped) == (n >= 8),
+			        "unexpected greedy cap size threshold");
+		}
+	}
+
+	// Eight independent vectors need outer products. A balanced tree costs
+	// four merges of size 4, two of size 16 and one of size 256.
+	std::vector<double> separate(64, ct::cost_domain::weight_identity());
+	for (int i = 0; i < 8; ++i) separate[i * 8 + i] = weight(2.);
+	ct::run_breadth_first(separate, 8, false, -1., 0., rng, dp);
+	require(dp.calculated.back() && dp.intermediate_weight_limit != uncapped,
+	        "no greedy cap for a disconnected input");
+	near_cost(dp.cost_total_rec.back(), cost(304.));
+	ct::run_breadth_first(separate, 8, true, -1., 0., rng, dp);
+	require(!dp.calculated.back(), "connected solver used a disconnected greedy tree");
+}
+
+void test_outer_product_pruning() {
+	ct::breadth_first_workspace dp;
+	std::default_random_engine rng(171);
+	const auto solve = [&](const ct::TensorNetwork& net) {
+		ct::Tree<> tree(net);
+		ct::Agent<> agent;
+		agent.work_on(tree);
+		agent.set_require_connected_output(false);
+		agent.build_tree(ct::NonPreprocess{}, ct::RandomBuilder{}, rng);
+		auto w = tree.global_window();
+		auto leaves = *w.leaves;
+		std::sort(leaves.begin(), leaves.end(), [](auto* a, auto* b) {
+			return a->val.tensor_id < b->val.tensor_id;
+		});
+		ct::WindowWeights weights;
+		ct::reduce_window_weights(leaves, weights, w.flat_edges);
+		for (bool connected : {true, false}) {
+			const auto expected = brute_force_optimal(net, connected);
+			if (!expected.feasible) continue;
+			const double best = std::log10(expected.best_flops);
+			for (double cap : {-1., ct::cost_domain::cost_from_log(best)}) {
+				ct::run_breadth_first(weights, connected, cap, 0., rng, dp);
+				require(dp.calculated.back(), "pruning discarded all optimal trees");
+				near_log(ct::cost_domain::to_log(dp.cost_total_rec.back()), best);
+			}
+		}
+	};
+
+	// A_i B_j C_ijk -> D_ijk: neither shared label is summed. The outer
+	// product costs 4 + 32 instead of 32 + 32 for either connected order.
+	const ct::TensorNetwork open{ct::TensorNetwork::Scale::linear, {2, 2, 8}, {},
+	                             {{0}, {1}, {0, 1, 2}}, {0, 1}};
+	solve(open);
+	require(dp.calculated[3], "necessary outer product on output hyperedges was lost");
+	near_log(ct::cost_domain::to_log(dp.cost_total_rec[7]), std::log10(36.));
+	// A_ik B_j C_ijl -> D_ikl: k is private to A. AB costs 32 and fits
+	// under the cap of 80, but its next use cannot compete with BC first.
+	solve({ct::TensorNetwork::Scale::linear, {2, 2, 8, 4}, {}, {{0, 2}, {1}, {0, 1, 3}}, {0}});
+	require(dp.allow_subset(3), "test must reach the outer-product check");
+	require(!dp.calculated[3], "dominated hyperedge outer product survived");
+
+	// The simultaneous outer product of the three vectors must survive.
+	solve({ct::TensorNetwork::Scale::linear, {2, 2, 2, 128}, {},
+	       {{0}, {1}, {2}, {0, 1, 2, 3}}, {}});
+	require(dp.calculated[7], "discarded a chain of outer products");
+	near_log(ct::cost_domain::to_log(dp.cost_total_rec[15]), std::log10(1036.));
+
+	// A path: deleting {0,2} disconnects the complement. For {0,4} the
+	// middle tensor alone bounds the size of the remote factor.
+	ct::TensorNetwork path{ct::TensorNetwork::Scale::linear, {2, 2, 2, 2}, {},
+	                       {{0}, {0, 1}, {1, 2}, {2, 3}, {3}}, {}};
+	solve(path);
+	require(!dp.allow_subset(5) && !dp.allow_subset(17), "path pruning missed a subset");
+	path.bond_dimensions[1] = path.bond_dimensions[2] = 8;
+	solve(path);
+	require(dp.allow_subset(17), "remote factor bound too strong");
+	path.bond_dimensions.push_back(128);
+	path.node_indices[1].push_back(4);
+	solve(path);
+	require(!dp.allow_subset(17), "ignored output legs on neighboring tensors");
+	path.node_indices[1].pop_back();
+	path.node_indices[0].push_back(4);
+	solve(path);
+	require(!dp.allow_subset(17), "outer product retained a private output leg");
+
+	// A genuinely disconnected input can require a final outer product.
+	solve({ct::TensorNetwork::Scale::linear, {2, 3, 4}, {}, {{0, 1}, {1}, {2}}, {}});
+	require(dp.allow_subset(5), "applied connected-input pruning to a disconnected graph");
+
+	for (int trial = 0; trial < 120; ++trial) {
+		const int n = 3 + trial % 6;
+		ct::TensorNetwork net;
+		net.type = ct::TensorNetwork::Scale::linear;
+		net.node_indices.resize(n);
+		for (int i = 1; i < n; ++i) {
+			const int j = rng() % i;
+			const int edge = static_cast<int>(net.bond_dimensions.size());
+			net.bond_dimensions.push_back(2 + rng() % 6);
+			net.node_indices[i].push_back(edge);
+			net.node_indices[j].push_back(edge);
+			if (trial % 4 >= 2 && i + 1 < n && (i == 1 || rng() % 2))
+				net.node_indices[i + 1].push_back(edge);
+			if (trial % 4 == 3 && rng() % 2) net.output_indices.push_back(edge);
+		}
+		net.node_indices[rng() % n].push_back(n - 1);
+		net.bond_dimensions.push_back(2 + rng() % 32);
+		solve(net);
+	}
+}
+
 // 1. Basic closed & open hyperedge arithmetic, IO roundtrip, and plan rejection.
 void test_io_and_basic_semantics() {
 	// 3 tensors sharing degree-3 hyperedge e=0 (dim 4) + free legs 1,2,3 (dim 2).
@@ -944,6 +1113,9 @@ void test_disconnected_hypergraph() {
 int main() {
 	try {
 		test_io_and_basic_semantics();
+		test_intermediate_limit();
+		test_greedy_cap();
+		test_outer_product_pruning();
 		test_exact_dp_and_ordered_vs_bruteforce();
 		test_reduction_theorems_and_traps();
 		test_end_to_end_optimizers_and_slicing();
