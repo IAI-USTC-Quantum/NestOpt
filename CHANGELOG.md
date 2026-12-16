@@ -2,6 +2,13 @@
 
 All notable changes to NestOpt are documented in this file.
 
+## [v1.3] - 2026-12-16
+
+- **Automatic cost bounds.** When no FLOP cap is supplied for an exact search over eight or more tensors, NestOpt builds a greedy tree and improves it with three-subtree rotations. The resulting cost gives the search an upper bound. Explicit caps are unchanged.
+- **Earlier pruning.** Producing an intermediate tensor `X` and using it in the next contraction together require at least `2 * |X|` scalar multiplications. The exact solver uses this bound to skip oversized intermediates on both ordinary networks and hypergraphs.
+- **Outer-product pruning.** When outer products are allowed, the solver uses separate rules for ordinary bonds and hyperedges to discard candidates that cannot improve the result.
+- Added regression tests against exhaustive search, including cases with open indices, disconnected networks and costs exactly at the cap.
+
 ## [v1.2] - 2026-12-10
 
 Faster simulated annealing and much faster nested local optimization (NLO), delivering **3–4× faster convergence** on hard large networks with no API breakage.

@@ -1,6 +1,6 @@
 # NestOpt
 
-[![版本 v1.2](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.2) [![C++23](docs/badges/cpp.svg)](#快速开始) [![数据集：38 个张量网络](docs/badges/dataset.svg)](tn/README.zh-CN.md#数据列表)
+[![版本 v1.3](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.3) [![C++23](docs/badges/cpp.svg)](#快速开始) [![数据集：38 个张量网络](docs/badges/dataset.svg)](tn/README.zh-CN.md#数据列表) [![许可证：Apache-2.0](docs/badges/license.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -82,7 +82,3 @@ Greedy 生成随机贪心初始树，SA-fast 是快速降温的模拟退火，LO
 - [算法说明](docs/algorithms.zh-CN.md)：建树、优化、预处理与切片。
 - [C++ API](docs/reference.zh-CN.md) 和 [CMake 接入示例](docs/usage.zh-CN.md#在-c-中使用)。
 - [网络文件格式与样例](tn/README.zh-CN.md)、[搜索轨迹格式](docs/output_format.md)。
-
-## 许可证
-
-[GNU 通用公共许可证第 3 版或更高版本](LICENSE)。

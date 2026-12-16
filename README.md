@@ -1,6 +1,6 @@
 # NestOpt
 
-[![Version v1.2](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.2) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks)
+[![Version v1.3](docs/badges/version.svg)](https://github.com/IAI-USTC-Quantum/NestOpt/tree/v1.3) [![C++23](docs/badges/cpp.svg)](#quick-start) [![Dataset: 38 tensor networks](docs/badges/dataset.svg)](tn/README.md#available-networks) [![License: Apache-2.0](docs/badges/license.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -82,7 +82,3 @@ Greedy is the randomized initial-tree builder. SA-fast is simulated annealing wi
 - [Algorithm guide](docs/algorithms.md): tree construction, optimization, preprocessing, and slicing.
 - [C++ API](docs/reference.md) and [CMake integration example](docs/usage.md#using-the-c-library).
 - [Network format and sample networks](tn/README.md) and [search-history format](docs/output_format.md).
-
-## License
-
-[GNU General Public License, version 3 or later](LICENSE).
